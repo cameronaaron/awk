@@ -37,7 +37,7 @@ use smallvec::SmallVec;
 pub use symbols::SymbolTable;
 
 use crate::{
-    AssignError, InterpreterError,
+    AssignError, InterpreterError, InterpreterWarning,
     io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
@@ -173,6 +173,7 @@ pub struct CallFrame {
 #[derive(Debug)]
 pub enum Signal {
     Suspend(IoRequest),
+    Warn(InterpreterWarning),
     Terminal(CtrlSig),
 }
 
@@ -585,7 +586,9 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::UserCall { dest, start, end, name } => {
-                    self.user_call(dest, start, end, name, metadata)?;
+                    if let Some(warning) = self.user_call(dest, start, end, name, metadata)? {
+                        return Ok(Signal::Warn(warning));
+                    }
                     continue;
                 }
                 Instruction::IndirectCall { dest, start, end, name, ty } => {
@@ -603,7 +606,9 @@ impl<'a> Interpreter<'a> {
                         ));
                     };
 
-                    self.user_call(dest, start, end, name, metadata)?;
+                    if let Some(warning) = self.user_call(dest, start, end, name, metadata)? {
+                        return Ok(Signal::Warn(warning));
+                    }
                     continue;
                 }
                 Instruction::Jump { to: Label(label) } => {
@@ -882,7 +887,7 @@ impl<'a> Interpreter<'a> {
         end: Reg,
         name: UserNonLocal,
         metadata: &[MetaId],
-    ) -> Result<()> {
+    ) -> Result<Option<InterpreterWarning>> {
         let reg_offset = start.0 as IxWidth + self.ctx.reg_offset;
         let Some(&Some(Function { arity, hwm_regs, ref code })) =
             self.symbols.functions.get_index(name)
@@ -891,13 +896,9 @@ impl<'a> Interpreter<'a> {
         };
         let call_arity = end.0 - start.0;
 
-        if arity < call_arity {
-            return Err(InterpreterError::ArityMismatch(
-                self.get_span(metadata),
-                arity,
-                call_arity,
-            ));
-        }
+        let warning = (arity < call_arity).then(|| {
+            InterpreterWarning::ExtraArguments(self.get_span(metadata), arity, call_arity)
+        });
 
         self.ctx.registers.reserve(reg_offset + hwm_regs as IxWidth);
         for reg in call_arity..arity {
@@ -921,7 +922,7 @@ impl<'a> Interpreter<'a> {
         self.ctx.code_end = code.0.end;
         self.ctx.program_counter = code.0.start;
         self.ctx.reg_offset = reg_offset;
-        Ok(())
+        Ok(warning)
     }
 
     fn get_span(&self, metadata: &[MetaId]) -> AriadneSpan {

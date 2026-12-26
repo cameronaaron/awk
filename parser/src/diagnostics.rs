@@ -43,7 +43,7 @@ pub trait Diagnostic: Error {
         self.add_diagnostic_cached(store, AriadneSpan(file, span));
     }
     fn add_diagnostic_cached(&self, store: &mut DiagnosticStore, span: AriadneSpan) {
-        let mut report = Report::build(ReportKind::Error, span.clone())
+        let mut report = Report::build(self.kind(), span.clone())
             .with_message(self.message())
             .with_config(Config::new().with_color(*COLOR));
 
@@ -52,6 +52,9 @@ pub trait Diagnostic: Error {
 
         store.unrecoverable |= self.is_unrecoverable();
         store.push(report.finish());
+    }
+    fn kind(&self) -> ReportKind<'static> {
+        ReportKind::Error
     }
     fn span(&self) -> Option<Span>;
     fn message(&self) -> &'static str;

@@ -13,7 +13,7 @@ use std::{
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, InterpreterWarning, Signal, Task,
     io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
@@ -78,10 +78,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         loop {
             match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
                 Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
+                Ok(Signal::Warn(warning)) => self.warn(&warning)?,
                 Ok(Signal::Terminal(t)) => return Ok(t),
                 Err(err) => return self.report(&err),
             }
         }
+    }
+
+    fn warn(&mut self, warning: &InterpreterWarning) -> Result<()> {
+        self.flush_streams()?;
+        warning.emit_diagnostic(&mut self.diagnostics);
+        self.diagnostics.flush()
     }
 
     /// Reports a runtime error. The task that raised it is dead, so the chunk

@@ -2183,10 +2183,6 @@ fn runtime_errors_exit_with_two() {
         ("BEGIN { x[1] = 1; print x }", "array as a scalar"),
         ("BEGIN { x = 1; x[1] = 2 }", "scalar as an array"),
         ("BEGIN { f() }", "undefined function"),
-        (
-            "function f(a) { return a } BEGIN { f(1, 2) }",
-            "too many arguments",
-        ),
     ];
     for (program, stderr) in cases {
         ucmd()
@@ -2952,4 +2948,126 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .succeeds()
             .stdout_only("   42|00042|%.*5d|");
     }
+}
+
+#[test]
+fn extra_arguments_to_a_function_are_only_a_warning() {
+    for (program, stdout, warnings) in [
+        (
+            "function f(x) { return x } BEGIN { print f(1, 2) }",
+            "1\n",
+            1,
+        ),
+        (
+            "function f() { return 7 } BEGIN { print f(1, 2, 3) }",
+            "7\n",
+            1,
+        ),
+        (
+            r#"function f(x) { return x } BEGIN { h = "f"; print @h(1, 2) }"#,
+            "1\n",
+            1,
+        ),
+        (
+            "function f(x) { return x } BEGIN { while (i++ < 3) print f(i, 2) }",
+            "1\n2\n3\n",
+            3,
+        ),
+        (
+            "function f(x) { return x } BEGIN { print f(1, f(2, 3), f(4, 5)) }",
+            "1\n",
+            3,
+        ),
+        (
+            "function f(n) { return n ? n + f(n - 1, n) : 0 } BEGIN { print f(4) }",
+            "10\n",
+            4,
+        ),
+        (
+            "function f(x, y, z) { y = 3; return x y z } BEGIN { print f(1, 2, 3, 4) f(5) }",
+            "13353\n",
+            1,
+        ),
+        (
+            "function f(x) { return x } BEGIN { if (0) f(1, 2); print 3 }",
+            "3\n",
+            0,
+        ),
+    ] {
+        let res = ucmd().arg(program).succeeds();
+        res.stdout_is(stdout);
+        let shown = res
+            .stderr_str()
+            .matches("Call with too many arguments!")
+            .count();
+        assert_eq!(shown, warnings, "{program}");
+    }
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[mode, "function f(x) { return x } BEGIN { print f(1, 2) }"])
+            .succeeds()
+            .stdout_is("1\n")
+            .stderr_contains("Call with too many arguments!");
+    }
+}
+
+#[test]
+fn extra_arguments_are_evaluated() {
+    for (program, stdout) in [
+        (
+            r#"function g(n) { print "g" n; return n }
+               function f(x) { print "f"; return x }
+               BEGIN { print f(g(1), g(2), g(3)) }"#,
+            "g1\ng2\ng3\nf\n1\n",
+        ),
+        (
+            "function f(x) { return x } BEGIN { print f(1, i++, i++); print i }",
+            "1\n2\n",
+        ),
+        (
+            "function f(x) { return x } BEGIN { y = 1; print f(y, y = 2), y }",
+            "1 2\n",
+        ),
+        (
+            "function f(x) { return x } BEGIN { a[1]; print f(1, a, a[2]), length(a) }",
+            "1 2\n",
+        ),
+        (
+            "function f(x) { x[1] = 5 } BEGIN { a[2]; f(a, a, b); print a[1], length(a), typeof(b) }",
+            "5 2 untyped\n",
+        ),
+        (
+            "function f(x) { return x } BEGIN { print f(1, q); q[1]; print length(q) }",
+            "1\n1\n",
+        ),
+        (
+            r#"function f(x) { return x } BEGIN { print f(1, $0 = "a b"), NF }"#,
+            "1 2\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_is(stdout);
+    }
+    ucmd()
+        .arg("function f(x) { return x } BEGIN { print f(1, 1 / 0) }")
+        .fails_with_code(2)
+        .stdout_is("");
+}
+
+#[test]
+fn an_error_after_extra_arguments_is_still_fatal() {
+    ucmd()
+        .arg("function f(x) { return 1 / x } BEGIN { print f(1, 2); print f(0, 2); print 3 }")
+        .fails_with_code(2)
+        .stdout_is("1\n");
+}
+
+#[test]
+fn a_warning_keeps_its_place_in_the_output() {
+    let res = ucmd()
+        .arg(r#"function f(x) { print "f" } BEGIN { printf "b"; f(1, 2); print "e" }"#)
+        .stderr_to_stdout()
+        .succeeds();
+    let output = res.stdout_str();
+    assert!(output.starts_with("bWarning: "), "{output}");
+    assert!(output.ends_with("f\ne\n"), "{output}");
 }

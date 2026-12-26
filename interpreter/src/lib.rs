@@ -9,7 +9,7 @@ mod vm;
 
 use std::borrow::Cow;
 
-use ariadne::{Color, Label, ReportBuilder};
+use ariadne::{Color, Label, ReportBuilder, ReportKind};
 pub use ir::{
     Instruction,
     lower::{Bytecode, CodeGen},
@@ -212,6 +212,49 @@ impl Diagnostic for InterpreterError {
     }
     fn is_unrecoverable(&self) -> bool {
         true
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InterpreterWarning {
+    #[error("Call with too many arguments!")]
+    ExtraArguments(AriadneSpan, u8, u8),
+}
+
+impl InterpreterWarning {
+    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
+        let Self::ExtraArguments(span, _, _) = self;
+        self.add_diagnostic_cached(store, span.clone());
+    }
+}
+
+impl Diagnostic for InterpreterWarning {
+    fn kind(&self) -> ReportKind<'static> {
+        ReportKind::Warning
+    }
+    fn message(&self) -> &'static str {
+        "TODO"
+    }
+    fn span(&self) -> Option<Span> {
+        let &Self::ExtraArguments(AriadneSpan(_, span), _, _) = self;
+        Some(span)
+    }
+    fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
+        report.add_label(
+            Label::new(span)
+                .with_message(self.to_string())
+                .with_color(Color::Yellow)
+                .with_order(1),
+        );
+    }
+    fn add_help(&self, report: &mut ReportBuilder<AriadneSpan>) {
+        let Self::ExtraArguments(_, expected, given) = self;
+        report.set_help(format!(
+            "This function accepts up to {expected} arguments, but {given} were provided."
+        ));
+    }
+    fn is_unrecoverable(&self) -> bool {
+        false
     }
 }
 
