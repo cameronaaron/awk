@@ -3267,6 +3267,58 @@ fn sub_and_gsub_create_a_missing_target() {
 }
 
 #[test]
+fn sub_and_gsub_reject_a_target_they_cannot_change() {
+    for fun in ["sub", "gsub"] {
+        for target in [
+            "($0)",
+            "($1)",
+            "(s)",
+            "(a[1])",
+            r#"("aa")"#,
+            "(5)",
+            r#"s """#,
+            r#"1 "a""#,
+            "toupper(s)",
+            "s = s",
+            "s++",
+            "-s",
+            "s + 1",
+            "1 ? s : s",
+            "/a/",
+            "length",
+        ] {
+            ucmd()
+                .arg(format!(
+                    r#"BEGIN {{ print "before"; {fun}(/a/, "x", {target}) }}"#
+                ))
+                .fails_with_code(1)
+                .no_stdout()
+                .stderr_contains("Syntax error");
+        }
+        for target in [
+            r#""b""#,
+            "5",
+            "-5",
+            "1 + 1",
+            "2 ^ 3",
+            r#""b" "c""#,
+            r#"!"a""#,
+            "s",
+            "$0",
+            "$1",
+            "$$0",
+            "a[1]",
+            "NF",
+        ] {
+            ucmd()
+                .arg(format!(r#"BEGIN {{ print {fun}(/a/, "x", {target}) }}"#))
+                .succeeds()
+                .stdout_only("0\n");
+        }
+    }
+}
+
+#[test]
 fn sub_only_changes_the_type_of_a_target_it_modifies() {
     check_begin(
         &[],

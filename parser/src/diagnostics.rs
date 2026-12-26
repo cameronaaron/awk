@@ -20,6 +20,8 @@ use either::Either;
 use lexer::{LexingError, Span};
 use thiserror::Error;
 
+use crate::ast::PlacingFunction;
+
 #[derive(Debug, Clone)]
 pub struct AriadneSpan(pub FileCache, pub Span);
 
@@ -188,6 +190,8 @@ pub enum ParsingError {
     NextInForbiddenCtx(Span),
     #[error("`nextfile` is forbidden in BEGIN, END, and ENDFILE rules!")]
     NextFileInForbiddenCtx(Span),
+    #[error("TODO")]
+    InvalidPlacingTarget(Span, PlacingFunction),
     #[error("{}", cannot_open_source(.1, .2))]
     CannotOpenSource(Span, String, String),
 }
@@ -245,6 +249,7 @@ impl ParsingError {
             | &Self::ReturnOutsideFunction(span)
             | &Self::CommandDoubleCall(span, _)
             | &Self::NextInForbiddenCtx(span)
+            | &Self::InvalidPlacingTarget(span, _)
             | &Self::CannotOpenSource(span, ..)
             | &Self::NextFileInForbiddenCtx(span) => Some(span),
         }

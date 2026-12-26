@@ -363,7 +363,8 @@ impl<'a, 'b> Pratt<'a, 'b> {
         } else if let Some(placing) = next.maps_to_placing_call() {
             // attempt to parse the target argument as a place, elsewhere fall
             // back to regular built-in functions.
-            self.parser.parse_function_call::<false>(lex, |mut args| {
+            let mut invalid_target = false;
+            let call = self.parser.parse_function_call::<false>(lex, |mut args| {
                 let has_target = args.len() == usize::from(placing.reg_arity()) + 1;
                 let Some(target) = has_target.then(|| args.pop()).flatten() else {
                     return ExprNode::BuiltinCall(placing.into(), args);
@@ -371,11 +372,19 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 match Place::try_lower_from(target) {
                     Ok(place) => ExprNode::PlacingCall(placing, args, place),
                     Err(arg) => {
+                        invalid_target = !arg.is_constant();
                         args.push(arg);
                         ExprNode::BuiltinCall(placing.into(), args)
                     }
                 }
-            })
+            })?;
+            if invalid_target {
+                return Err(ParsingError::InvalidPlacingTarget(
+                    lex.span().since(anchor),
+                    placing,
+                ));
+            }
+            Ok(call)
         } else if let Some(builtin) = next.maps_to_builtin() {
             self.parser
                 .parse_function_call::<false>(lex, |args| ExprNode::BuiltinCall(builtin, args))

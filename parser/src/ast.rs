@@ -347,7 +347,7 @@ pub enum BuiltinFunction {
 /// and may be written back to. This means the VM must defer operand fetch for
 /// this last argument and execute different code, so they are specialized.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 #[display(rename_all = "lowercase")]
 pub enum PlacingFunction {
     Sub = BuiltinFunction::Sub as u8,
@@ -556,6 +556,45 @@ impl ArrayOperator {
                 span,
                 "expected an array operator.".into(),
             )),
+        }
+    }
+}
+
+impl Expr<'_> {
+    pub fn is_constant(&self) -> bool {
+        self.is_number_constant() || self.is_string_constant()
+    }
+
+    fn is_number_constant(&self) -> bool {
+        use BinaryOperator::{Add, Divide, Modulo, Multiply, Raise, Subtract};
+
+        match self {
+            Self::Leaf(atom, _) => matches!(
+                atom,
+                Atom::Integer(_) | Atom::Number(_) | Atom::BigInt() | Atom::BigFloat()
+            ),
+            Self::Node(node, _) => match &**node {
+                ExprNode::UnaryOperation(UnaryOperator::Negative, arg) => arg.is_number_constant(),
+                ExprNode::UnaryOperation(UnaryOperator::Negation, arg) => arg.is_constant(),
+                ExprNode::BinaryOperation(
+                    Add | Subtract | Multiply | Divide | Raise | Modulo,
+                    lhs,
+                    rhs,
+                ) => lhs.is_number_constant() && rhs.is_number_constant(),
+                _ => false,
+            },
+        }
+    }
+
+    fn is_string_constant(&self) -> bool {
+        match self {
+            Self::Leaf(atom, _) => matches!(atom, Atom::String(_)),
+            Self::Node(node, _) => match &**node {
+                ExprNode::BinaryOperation(BinaryOperator::Concat, lhs, rhs) => {
+                    lhs.is_string_constant() && rhs.is_string_constant()
+                }
+                _ => false,
+            },
         }
     }
 }
