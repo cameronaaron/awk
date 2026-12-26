@@ -131,7 +131,13 @@ impl<'a> Interpreter<'a> {
                     value_length(&Value::new_str(self.record.raw())) as f64,
                 ))
             }
-            [v] => Ok(Value::new_num(value_length(v) as f64)),
+            [v] => {
+                let len = match v.as_table() {
+                    Some(table) => self.symbols.table_len(table),
+                    None => value_length(v),
+                };
+                Ok(Value::new_num(len as f64))
+            }
             _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
         }
     }

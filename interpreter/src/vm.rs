@@ -49,7 +49,7 @@ use crate::{
         io::{IoRequest, IoResponse, StreamId},
         sort::{SortOrder, Sorter},
         symbols::{Record, Symbol},
-        types::Value,
+        types::{Table, Value},
     },
 };
 
@@ -229,6 +229,7 @@ impl<'a> Interpreter<'a> {
                 symbols.set_procinfo_fs(BuiltInVar::Fs);
                 symbols.define_unlexed_builtins();
             }
+            symbols.define_functab();
         }
         Self {
             ctx: Task::empty(),
@@ -446,7 +447,10 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::CopyA { dest, arg, ty } => {
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| Some(arr.clone()))?;
+                    let val = match place.array(self) {
+                        Some(arr) => arr.clone(),
+                        None => Value::new_table(self.get_table(place, metadata)?),
+                    };
                     self.write_reg(dest, val);
                 }
                 Instruction::CopyP { dest, arg, ty } => {
@@ -554,14 +558,25 @@ impl<'a> Interpreter<'a> {
                 Instruction::IndexS { dest, arg, start, end, ty } => {
                     let key = self.make_array_key(start, end);
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.get_array_elem(&key))?;
+                    let val = match place.array(self).and_then(|arr| arr.get_array_elem(&key)) {
+                        Some(val) => val,
+                        None => self.table_elem(place, &key, metadata)?,
+                    };
 
                     self.write_reg(dest, val);
                 }
                 Instruction::IndexA { dest, arg, start, end, ty } => {
                     let key = self.make_array_key(start, end);
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.array_elem_aoa(key))?;
+                    let val = match place.array(self) {
+                        Some(arr) => arr.array_elem_aoa(key),
+                        None => {
+                            Some(self.table_elem(place, &key, metadata)?).filter(Value::is_array)
+                        }
+                    };
+                    let val = val.ok_or_else(|| {
+                        InterpreterError::ArrayUseOfScalar(self.get_span(metadata))
+                    })?;
 
                     self.write_reg(dest, val);
                 }
@@ -590,17 +605,30 @@ impl<'a> Interpreter<'a> {
                     let val = self.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    match place.array(self) {
+                        Some(arr) => arr.array_insert(key, val.clone()),
+                        None => return Err(self.write_error(place, &key, metadata)),
+                    };
                     self.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {
                     // Remember typedness
-                    self.get_array(Place::new(arg, ty), metadata, Value::reset_array)?;
+                    let place = Place::new(arg, ty);
+                    if place.array(self).and_then(Value::reset_array).is_none() {
+                        return Err(self.delete_error(place, metadata));
+                    }
                 }
                 Instruction::DeleteP { arg, ty, start, end } => {
                     let key = self.make_array_key(start, end);
                     // Forget typedness
-                    self.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
+                    let place = Place::new(arg, ty);
+                    if place
+                        .array(self)
+                        .and_then(|arr| arr.array_remove(&key))
+                        .is_none()
+                    {
+                        return Err(self.delete_error(place, metadata));
+                    }
                 }
                 Instruction::ForInKeys { dest, arg, ty } => {
                     let keys = self.for_in_keys(Place::new(arg, ty), metadata)?;
@@ -635,16 +663,13 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::In { dest, lhs, rhs, tyr, tyl } => {
                     let key = self.get_val(rhs, tyr, metadata, Value::clone)?;
-                    let key = key.to_bytes();
-                    let place = Place::new(lhs, tyl);
-                    let val = self.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
+                    let val = self.array_has(Place::new(lhs, tyl), &key.to_bytes(), metadata)?;
 
                     self.write_reg(dest, val);
                 }
                 Instruction::InA { dest, arg, start, end, ty } => {
                     let key = self.make_array_key(start, end);
-                    let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
+                    let val = self.array_has(Place::new(arg, ty), &key, metadata)?;
 
                     self.write_reg(dest, val);
                 }
@@ -789,7 +814,7 @@ impl<'a> Interpreter<'a> {
         match BuiltInVar::try_from(&var) {
             Ok(sys)
                 if !sys.is_always_scalar()
-                    && (matches!(sys, BuiltInVar::Symtab | BuiltInVar::Functab)
+                    && (matches!(sys, BuiltInVar::Symtab)
                         || self.symbols.get_btin(sys).is_array()) =>
             {
                 Err(AssignError::Array(sys.to_string()))
@@ -863,17 +888,59 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    /// Convenience wrapper to add errors from context metadata.
-    fn get_array<T>(
-        &mut self,
-        place: Place,
-        metadata: &[MetaId],
-        f: impl FnOnce(&mut Value<'a>) -> Option<T>,
-    ) -> Result<T> {
+    #[inline(always)]
+    fn array_has(&mut self, place: Place, key: &[u8], metadata: &[MetaId]) -> Result<bool> {
+        if let Some(has) = place.array(self).and_then(|arr| arr.has_array_elem(key)) {
+            return Ok(has);
+        }
+        let table = self.get_table(place, metadata)?;
+        Ok(self.symbols.table_has(table, key))
+    }
+
+    #[cold]
+    fn get_table(&mut self, place: Place, metadata: &[MetaId]) -> Result<Table> {
         place
-            .array(self)
-            .and_then(f)
+            .value(self)
+            .and_then(|val| val.as_table())
             .ok_or_else(|| InterpreterError::ArrayUseOfScalar(self.get_span(metadata)))
+    }
+
+    #[cold]
+    fn table_elem(&mut self, place: Place, key: &[u8], metadata: &[MetaId]) -> Result<Value<'a>> {
+        let table = self.get_table(place, metadata)?;
+        let val = match table {
+            Table::Functab => self.symbols.functab_elems().get(key).cloned(),
+        };
+        val.ok_or_else(|| {
+            let key = String::from_utf8_lossy(key).into_owned();
+            InterpreterError::NoSuchElement(self.get_span(metadata), table, key)
+        })
+    }
+
+    #[cold]
+    fn write_error(&mut self, place: Place, key: &[u8], metadata: &[MetaId]) -> InterpreterError {
+        match self.get_table(place, metadata) {
+            Ok(table) => {
+                let key = String::from_utf8_lossy(key).into_owned();
+                InterpreterError::ReadOnlyElement(self.get_span(metadata), table, key)
+            }
+            Err(err) => err,
+        }
+    }
+
+    #[cold]
+    fn delete_error(&mut self, place: Place, metadata: &[MetaId]) -> InterpreterError {
+        match self.get_table(place, metadata) {
+            Ok(table) => InterpreterError::DeleteFromTable(self.get_span(metadata), table),
+            Err(err) => err,
+        }
+    }
+
+    #[cold]
+    fn table_snapshot(&self, table: Table) -> Value<'a> {
+        Value::new_array(match table {
+            Table::Functab => self.symbols.functab_elems().clone(),
+        })
     }
 
     /// Convenience wrapper to write a value at the current reg slice.
@@ -922,10 +989,17 @@ impl<'a> Interpreter<'a> {
             None => Some(Cow::default()),
         };
         let order = name.as_deref().and_then(SortOrder::parse);
+        let mut array = if let Some(arr) = place.array(self) {
+            arr.clone()
+        } else {
+            let table = self.get_table(place, metadata)?;
+            self.table_snapshot(table)
+        };
+        let scalar_use = || InterpreterError::ArrayUseOfScalar(self.get_span(metadata));
         if order.is_some() || matches!(name.as_deref(), Some(b"" | b"@unsorted")) {
-            return self.get_array(place, metadata, |arr| arr.array_keys(order));
+            return array.array_keys(order).ok_or_else(scalar_use);
         }
-        let entries = self.get_array(place, metadata, Value::array_entries)?;
+        let entries = array.array_entries().ok_or_else(scalar_use)?;
         if entries.is_empty() {
             return Ok(Value::new_keys(StdVec::new()));
         }
@@ -1262,10 +1336,16 @@ impl Place {
     }
 
     /// Forces array typeck and returns the resolved place.
+    #[inline(always)]
     fn array<'v, 'a>(self, intrp: &'v mut Interpreter<'a>) -> Option<&'v mut Value<'a>> {
+        self.value(intrp)?.array_context()
+    }
+
+    #[inline(always)]
+    fn value<'v, 'a>(self, intrp: &'v mut Interpreter<'a>) -> Option<&'v mut Value<'a>> {
         // `Place` is built from an instruction's (arg, `PlaceTy`) pair, and the
         // lowering only writes the union field matching that tag.
-        match self.ty {
+        Some(match self.ty {
             // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
             PlaceTy::Reg => intrp.read_reg_mut(unsafe { self.arg.reg }),
             // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
@@ -1274,8 +1354,7 @@ impl Place {
             PlaceTy::BtInVal if unsafe { self.arg.sys }.is_always_scalar() => return None,
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.arg.sys }),
-        }
-        .array_context()
+        })
     }
 
     #[inline(always)]

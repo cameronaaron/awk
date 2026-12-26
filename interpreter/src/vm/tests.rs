@@ -27,7 +27,7 @@ fn with_vm(source: &str, f: impl FnOnce(&mut Interpreter, &Bytecode)) {
         .parse(FileCache::Cli(0), source.as_bytes())
         .expect("parse");
     let mut cg = CodeGen::new(&arena);
-    cg.lower_ast(ast).expect("lower");
+    cg.lower_ast(ast, ExecMode::Uu).expect("lower");
     let metadata = take(&mut ast.loc_metadata);
     let bc = cg.bytecode();
     let mut intrp = Interpreter::new(ExecMode::Uu, cg, metadata);

@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-//! TODO: `SYMTAB`, `FUNCTAB` magic, auto-set variables.
+//! TODO: `SYMTAB` magic, auto-set variables.
 
 use std::{iter::once, mem::take};
 
@@ -13,7 +13,7 @@ use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
-use parser::{Identifier, Span, SpanExt, StaticInterner};
+use parser::{BuiltinFunction, Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
     ir::{BuiltInVar, IxWidth, UserNonLocal},
     vm::{
         Function, regex,
-        types::{ArrayMap, Value},
+        types::{ArrayMap, Table, Value},
     },
 };
 
@@ -35,8 +35,8 @@ pub struct SymbolTable<'a> {
     pub(super) functions: RawSymbolTable<'a, Option<Function>>,
     used_builtins: u32,
     globals: Vec<bool>,
-    // Built-in variables as dedicated fields. `SYMTAB` and `FUNCTAB` are
-    // intentionally omitted — they will be separate instructions.
+    functab_elems: ArrayMap<'a>,
+    // Built-in variables as dedicated fields. `SYMTAB` is intentionally omitted.
     /// Number of elements in `ARGV`. Set from the CLI at startup; the program may
     /// change it to add/drop input files.
     pub(super) argc: Value<'a>,
@@ -105,6 +105,7 @@ pub struct SymbolTable<'a> {
     /// GNU extension: gettext text domain for localized strings. Default
     /// `"messages"`.
     pub(super) textdomain: Value<'a>,
+    pub(super) functab: Value<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +190,7 @@ impl<'a> SymbolTable<'a> {
             functions: RawSymbolTable::new_in(arena),
             used_builtins: 0,
             globals: Vec::new(),
+            functab_elems: ArrayMap::default(),
             // Static / well-known defaults; I/O-driven values stay at their
             // pre-input zeros/empties until the reader wires them up.
             argc: Value::new_int(0),
@@ -218,6 +220,7 @@ impl<'a> SymbolTable<'a> {
             rlength: Value::new_int(0),
             subsep: Value::new_str(b"\x1c"),
             textdomain: Value::new_str(b"messages"),
+            functab: Value::new_untyped(),
         }
     }
 
@@ -329,6 +332,33 @@ impl<'a> SymbolTable<'a> {
         }
     }
 
+    pub(super) fn define_functab(&mut self) {
+        self.functab = Value::new_table(Table::Functab);
+        if self.is_used(BuiltInVar::Functab) {
+            self.functab_elems = BuiltinFunction::all()
+                .map(|fun| fun.to_string().into_bytes())
+                .chain(self.function_names())
+                .map(|name| (name.clone(), Value::new_string(name.as_slice().into())))
+                .collect();
+        }
+    }
+
+    pub(super) const fn functab_elems(&self) -> &ArrayMap<'a> {
+        &self.functab_elems
+    }
+
+    pub fn table_len(&self, table: Table) -> usize {
+        match table {
+            Table::Functab => self.functab_elems.len(),
+        }
+    }
+
+    pub(super) fn table_has(&self, table: Table, key: &[u8]) -> bool {
+        match table {
+            Table::Functab => self.functab_elems.contains_key(key),
+        }
+    }
+
     pub(super) fn global_vars(&self) -> impl Iterator<Item = (Vec<u8>, Symbol)> {
         let builtins = BuiltInVar::all()
             .filter(|var| !matches!(var, BuiltInVar::Symtab | BuiltInVar::Functab))
@@ -393,6 +423,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rlength => &self.rlength,
             BuiltInVar::Environ => &self.environ,
             BuiltInVar::Procinfo => &self.procinfo,
+            BuiltInVar::Functab => &self.functab,
             _ => todo!(),
         }
     }
@@ -418,6 +449,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rlength => &mut self.rlength,
             BuiltInVar::Environ => &mut self.environ,
             BuiltInVar::Procinfo => &mut self.procinfo,
+            BuiltInVar::Functab => &mut self.functab,
             _ => todo!(),
         }
     }

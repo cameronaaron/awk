@@ -54,6 +54,7 @@ enum AwkValue<'a> {
     Regex(Rc<AwkRegex>),
     StrNum(Rc<AwkStrNum>),
     Array(Rc<RefCell<ArrayMap<'a>>>),
+    Table(Table),
     Bool(AwkBool),
     Int(AwkInt),
     Untyped,
@@ -61,6 +62,12 @@ enum AwkValue<'a> {
     /// The keys a `for (k in a)` loop visits. Only ever held in a register.
     Keys(Rc<[Value<'a>]>),
     Sorter(Rc<RefCell<Sorter<'a>>>),
+}
+
+#[derive(Clone, Copy, Debug, Display, PartialEq, Eq)]
+#[display(rename_all = "UPPERCASE")]
+pub enum Table {
+    Functab,
 }
 
 #[repr(transparent)]
@@ -372,7 +379,18 @@ impl<'a> Value<'a> {
     }
 
     pub const fn is_array(&self) -> bool {
-        matches!(self, Self(AwkValue::Array(_)))
+        matches!(self, Self(AwkValue::Array(_) | AwkValue::Table(_)))
+    }
+
+    pub const fn new_table(table: Table) -> Self {
+        Self(AwkValue::Table(table))
+    }
+
+    pub const fn as_table(&self) -> Option<Table> {
+        match self {
+            &Self(AwkValue::Table(table)) => Some(table),
+            _ => None,
+        }
     }
 
     pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
@@ -456,7 +474,7 @@ impl<'a> AwkValue<'a> {
     fn scalar_context(&mut self) -> Option<&mut Self> {
         match self {
             Self::Untyped => *self = Self::Unassigned,
-            Self::Array(_) => return None,
+            Self::Array(_) | Self::Table(_) => return None,
             _ => {}
         }
         Some(self)
@@ -581,14 +599,14 @@ impl<'a> AwkValue<'a> {
     fn array_keys(&mut self, order: Option<SortOrder>) -> Option<Value<'a>> {
         let arr = self.as_array()?;
         let arr = arr.borrow();
-        let keys = match order {
-            Some(order) => order.sorted_keys(&arr).into(),
-            None => arr
-                .keys()
-                .map(|key| Value::new_string(key.as_slice().into()))
-                .collect(),
-        };
-        Some(Value(Self::Keys(keys)))
+        Some(match order {
+            Some(order) => Value::new_keys(order.sorted_keys(&arr)),
+            None => Value(Self::Keys(
+                arr.keys()
+                    .map(|key| Value::new_string(key.as_slice().into()))
+                    .collect(),
+            )),
+        })
     }
 
     fn array_elem_aoa(&mut self, key: Vec<u8>) -> Option<Value<'a>> {
@@ -627,7 +645,9 @@ impl<'a> AwkValue<'a> {
             }
             &Self::Bool(AwkBool(false)) => out.push(b'0'),
             &Self::Bool(AwkBool(true)) => out.push(b'1'),
-            Self::Array(_) => panic!("Attempted to use array in scalar context!"),
+            Self::Array(_) | Self::Table(_) => {
+                panic!("Attempted to use array in scalar context!")
+            }
             _ => {}
         }
     }
@@ -648,7 +668,7 @@ impl<'a> AwkValue<'a> {
             Self::String(_) | Self::Str(_) => b"string",
             Self::StrNum(_) => b"strnum",
             Self::Regex(_) => b"regexp",
-            Self::Array(_) => b"array",
+            Self::Array(_) | Self::Table(_) => b"array",
             Self::Untyped | Self::Keys(_) | Self::Sorter(_) => b"untyped",
             Self::Unassigned => b"unassigned",
         };
@@ -784,7 +804,7 @@ impl PartialEq for AwkValue<'_> {
             (_, Self::Untyped | Self::Unassigned) if let Some(s) = self.as_str() => s.is_empty(),
             (Self::Untyped | Self::Unassigned, Self::Untyped | Self::Unassigned) => true,
             (Self::Untyped | Self::Unassigned, _) | (_, Self::Untyped | Self::Unassigned) => false,
-            (Self::Array(_), _) | (_, Self::Array(_)) => {
+            (Self::Array(_) | Self::Table(_), _) | (_, Self::Array(_) | Self::Table(_)) => {
                 panic!("Attempted to use array in scalar context!")
             }
             _ => unreachable!(),
@@ -842,7 +862,7 @@ impl PartialOrd for AwkValue<'_> {
             (_, Self::Untyped | Self::Unassigned) if let Some(s) = self.as_str() => {
                 s.as_ref().partial_cmp(b"")
             }
-            (Self::Array(_), _) | (_, Self::Array(_)) => {
+            (Self::Array(_) | Self::Table(_), _) | (_, Self::Array(_) | Self::Table(_)) => {
                 panic!("Attempted to use array in scalar context!")
             }
             (Self::Untyped | Self::Unassigned, Self::Untyped | Self::Unassigned) => {
@@ -889,7 +909,8 @@ impl Display for AwkValue<'_> {
             | AwkValue::Untyped
             | AwkValue::Unassigned
             | AwkValue::Keys(_)
-            | AwkValue::Sorter(_) => Ok(()),
+            | AwkValue::Sorter(_)
+            | AwkValue::Table(_) => Ok(()),
         }
     }
 }

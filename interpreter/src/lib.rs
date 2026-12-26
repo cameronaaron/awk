@@ -17,7 +17,7 @@ pub use ir::{
 use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
 use vm::FormatError;
-pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io};
+pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io, types::Table};
 
 /// Compile-time name-space errors found while lowering (not parse syntax).
 /// The source span comes from expression/statement metadata, not from the error.
@@ -30,6 +30,8 @@ pub enum LoweringError {
     FunctionUsedAsVariable(String),
     #[error("attempt to use non-function `{}' in function call", .0)]
     NonFunctionCall(String),
+    #[error("TODO")]
+    DeleteFromTable(Table),
 }
 
 impl Diagnostic for LoweringError {
@@ -96,6 +98,12 @@ pub enum InterpreterError {
     UnknownSortOrder(AriadneSpan, String),
     #[error("TODO")]
     LeftComparison(AriadneSpan),
+    #[error("TODO")]
+    NoSuchElement(AriadneSpan, Table, String),
+    #[error("TODO")]
+    ReadOnlyElement(AriadneSpan, Table, String),
+    #[error("TODO")]
+    DeleteFromTable(AriadneSpan, Table),
     #[error("{1}")]
     Printf(AriadneSpan, FormatError),
     #[error("{1}")]
@@ -117,6 +125,9 @@ impl InterpreterError {
             | Self::UnknownIndFunction(span, _)
             | Self::UnknownSortOrder(span, _)
             | Self::LeftComparison(span)
+            | Self::NoSuchElement(span, _, _)
+            | Self::ReadOnlyElement(span, _, _)
+            | Self::DeleteFromTable(span, _)
             | Self::RecursionDepth(span)
             | Self::ArityMismatch(span, _, _)
             | Self::UnknownFunction(span)
@@ -145,6 +156,9 @@ impl Diagnostic for InterpreterError {
             | &Self::UnknownIndFunction(AriadneSpan(_, span), _)
             | &Self::UnknownSortOrder(AriadneSpan(_, span), _)
             | &Self::LeftComparison(AriadneSpan(_, span))
+            | &Self::NoSuchElement(AriadneSpan(_, span), _, _)
+            | &Self::ReadOnlyElement(AriadneSpan(_, span), _, _)
+            | &Self::DeleteFromTable(AriadneSpan(_, span), _)
             | &Self::RecursionDepth(AriadneSpan(_, span))
             | &Self::ArityMismatch(AriadneSpan(_, span), _, _)
             | &Self::UnknownFunction(AriadneSpan(_, span))

@@ -21,7 +21,7 @@ use std::{
 };
 
 use bumpalo::Bump;
-use interpreter::{AssignError, CodeGen, ExecMode, Interpreter};
+use interpreter::{AssignError, CodeGen, ExecMode, Interpreter, LoweringError};
 use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 
 use crate::{
@@ -51,6 +51,14 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             };
             exit_err(Option::<&str>::None, code)
         }
+    };
+
+    // `--posix` / `--traditional` select ExecMode::Posix (RS first-char-only,
+    // FS="" whole-record field, stricter regex). Keep this mapping out of RS-only PRs.
+    let mode = if args.posix || args.traditional {
+        ExecMode::Posix
+    } else {
+        ExecMode::Uu
     };
 
     let rt_arena = Bump::with_capacity(4000); // 4KB minus metadata-ish
@@ -85,10 +93,14 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         }
 
         let mut cg = CodeGen::new(&rt_arena);
-        if let Err((span, err)) = cg.lower_ast(ast) {
+        if let Err((span, err)) = cg.lower_ast(ast, mode) {
+            let code = match err {
+                LoweringError::DeleteFromTable(_) => AWK_FATAL_CODE,
+                _ => EXIT_FAILURE,
+            };
             err.add_diagnostic_cached(&mut ast.diagnostics, span);
             ast.diagnostics.flush()?;
-            exit_err(Option::<&str>::None, EXIT_FAILURE)
+            exit_err(Option::<&str>::None, code)
         }
         (cg, take(&mut ast.loc_metadata), take(&mut ast.diagnostics))
     };
@@ -132,13 +144,6 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         writeln!(out, "{table}")?;
     }
 
-    // `--posix` / `--traditional` select ExecMode::Posix (RS first-char-only,
-    // FS="" whole-record field, stricter regex). Keep this mapping out of RS-only PRs.
-    let mode = if args.posix || args.traditional {
-        ExecMode::Posix
-    } else {
-        ExecMode::Uu
-    };
     let mut intrp = Interpreter::new(mode, cg, metadata);
     // `-v name=value` and `-F sepstring` (`-v FS=sepstring`), in command-line
     // order, before BEGIN. Escapes such as `\t` are decoded as in a string

@@ -22,9 +22,8 @@ use parser::{
 };
 use smallvec::SmallVec;
 
-use crate::LoweringError;
 use crate::{
-    CodeRange,
+    CodeRange, ExecMode, LoweringError, Table,
     ir::{
         Arg, ConstNonLocal, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::utils::{
@@ -61,6 +60,7 @@ pub struct CodeGen<'a> {
     local_args: SmallVec<[UserNonLocal; 4]>,
     /// First name-space error found while lowering (function vs variable).
     lowering_error: Option<(MetaId, LoweringError)>,
+    mode: ExecMode,
 }
 
 impl<'a> CodeGen<'a> {
@@ -82,10 +82,16 @@ impl<'a> CodeGen<'a> {
             continue_label: None,
             local_args: SmallVec::new(),
             lowering_error: None,
+            mode: ExecMode::Uu,
         }
     }
 
-    pub fn lower_ast(&mut self, ast: &Ast) -> Result<(), (AriadneSpan, LoweringError)> {
+    pub fn lower_ast(
+        &mut self,
+        ast: &Ast,
+        mode: ExecMode,
+    ) -> Result<(), (AriadneSpan, LoweringError)> {
+        self.mode = mode;
         // Populate the function name space before any bodies or rules so
         // `TypedPlace::new_user` can reject function names used as variables.
         for &name in ast.functions.keys() {
@@ -114,6 +120,12 @@ impl<'a> CodeGen<'a> {
     pub(super) fn fail_namespace(&mut self, err: LoweringError) {
         if self.lowering_error.is_none() {
             self.lowering_error = Some((self.current_metadata, err));
+        }
+    }
+
+    fn check_delete(&mut self, var: &Variable) {
+        if matches!(var, Variable::Functab) && self.mode != ExecMode::Posix {
+            self.fail_namespace(LoweringError::DeleteFromTable(Table::Functab));
         }
     }
 
@@ -410,12 +422,14 @@ impl<'a> CodeGen<'a> {
             }
             SimpleStatement::DeleteElement(place, metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
+                this.check_delete(&place.0);
                 this.load_array_place(place, |this, arg, ty, (start, end)| {
                     this.emit(Instruction::DeleteP { arg, ty, start, end });
                 });
             }
             SimpleStatement::Delete(var, metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
+                this.check_delete(var);
                 let (arg, ty) = TypedPlace::new_var(this, var).into_place();
                 this.emit(Instruction::DeleteA { arg, ty });
             }

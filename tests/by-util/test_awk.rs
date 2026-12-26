@@ -3012,16 +3012,14 @@ fn environ_is_an_ordinary_array() {
 
 #[test]
 fn assigning_to_a_built_in_array_is_fatal() {
-    for name in ["ENVIRON", "ARGV", "PROCINFO"] {
+    for name in ["ENVIRON", "ARGV", "PROCINFO", "FUNCTAB"] {
         for program in [
             format!("BEGIN {{ {name} = 1 }}"),
             format!("BEGIN {{ {name}++ }}"),
             format!("BEGIN {{ print {name} }}"),
             format!("BEGIN {{ x[1]; for ({name} in x); }}"),
         ] {
-            let result = ucmd().arg(&program).fails_with_code(2);
-            result.no_stdout();
-            assert!(!result.stderr_str().contains("panicked"), "{program}");
+            check_fatal(&program);
         }
     }
     for name in ["ENVIRON", "PROCINFO", "SYMTAB", "FUNCTAB"] {
@@ -3347,4 +3345,113 @@ fn a_comparison_function_may_run_in_a_function_that_leaves_the_rule() {
         .pipe_in("x\n")
         .succeeds()
         .stdout_only("2\n1\nend\n");
+}
+
+#[track_caller]
+fn check(args: &[&str], stdout: &str) {
+    ucmd().args(args).succeeds().stdout_only(stdout);
+}
+
+#[track_caller]
+fn check_fatal(program: &str) {
+    let result = ucmd().arg(program).fails_with_code(2);
+    result.no_stdout();
+    assert!(!result.stderr_str().contains("panicked"), "{program}");
+}
+
+#[test]
+fn functab_maps_every_function_name_to_itself() {
+    check(
+        &[r#"function foo() { print "foo!" }
+        @namespace "n"
+        function bar() {}
+        BEGIN {
+            print ("foo" in FUNCTAB), ("n::bar" in FUNCTAB), ("bar" in FUNCTAB)
+            print ("awk::foo" in FUNCTAB), ((1, 2) in FUNCTAB)
+            print FUNCTAB["n::bar"], FUNCTAB["substr"]
+        }
+        @namespace "awk"
+        BEGIN {
+            print typeof(FUNCTAB), isarray(FUNCTAB)
+            for (k in FUNCTAB) { n++; bad += FUNCTAB[k] != k }
+            print n == length(FUNCTAB), bad
+            f = FUNCTAB["foo"]; @f()
+        }"#],
+        "1 1 0\n0 0\nn::bar substr\narray 1\n1 0\nfoo!\n",
+    );
+}
+
+#[test]
+fn functab_can_be_passed_and_sorted() {
+    check(
+        &[r#"function b1() {}
+        function a1() {}
+        function show(t,    k) {
+            for (k in t) if (k ~ /1$/) printf "%s ", t[k]
+            print length(t) == length(FUNCTAB), ("a1" in t)
+        }
+        function desc(i1, v1, i2, v2) { return i1 < i2 ? 1 : -1 }
+        BEGIN {
+            PROCINFO["sorted_in"] = "@ind_str_asc"; show(FUNCTAB)
+            PROCINFO["sorted_in"] = "@val_str_desc"; show(FUNCTAB)
+            PROCINFO["sorted_in"] = "desc"; show(FUNCTAB)
+        }"#],
+        "a1 b1 1 1\nb1 a1 1 1\nb1 a1 1 1\n",
+    );
+}
+
+#[test]
+fn functab_is_read_only() {
+    for program in [
+        r#"BEGIN { FUNCTAB["a"] = 1 }"#,
+        r#"BEGIN { FUNCTAB["length"] = "length" }"#,
+        r#"BEGIN { FUNCTAB["length"]++ }"#,
+        r#"BEGIN { FUNCTAB["length"][1] = 1 }"#,
+        r#"BEGIN { FUNCTAB["nope"][1] = 1 }"#,
+        "BEGIN { print FUNCTAB[0] }",
+        "BEGIN { delete FUNCTAB }",
+        r#"BEGIN { delete FUNCTAB["length"] }"#,
+        r#"function f(t) { t["x"] = 1 } BEGIN { f(FUNCTAB) }"#,
+    ] {
+        check_fatal(program);
+    }
+}
+
+#[test]
+fn functab_is_an_ordinary_variable_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        check(
+            &[
+                mode,
+                "-v",
+                "FUNCTAB=1",
+                "BEGIN { print FUNCTAB; FUNCTAB = 4; print FUNCTAB }",
+            ],
+            "1\n4\n",
+        );
+    }
+    check(
+        &[
+            "--posix",
+            r#"BEGIN { FUNCTAB["a"]; delete FUNCTAB["a"]; print length(FUNCTAB) }"#,
+        ],
+        "0\n",
+    );
+}
+
+#[test]
+fn functab_cannot_be_deleted_through_a_parameter() {
+    // BUG(gawk): it deletes the elements, and may crash afterwards.
+    check_fatal("function f(t) { delete t } BEGIN { f(FUNCTAB) }");
+    check_fatal(r#"function f(t) { delete t["length"] } BEGIN { f(FUNCTAB) }"#);
+}
+
+#[test]
+fn deleting_from_functab_fails_before_the_program_runs() {
+    for delete in ["delete FUNCTAB", r#"delete FUNCTAB["length"]"#] {
+        check_fatal(&format!(r#"BEGIN {{ print "no"; {delete} }}"#));
+        check_fatal(&format!(
+            r#"BEGIN {{ print "no" }} function unused() {{ {delete} }}"#
+        ));
+    }
 }
