@@ -344,6 +344,20 @@ pub enum BuiltinFunction {
 }
 
 impl BuiltinFunction {
+    pub const fn takes_arrays(self) -> bool {
+        matches!(
+            self,
+            Self::Length
+                | Self::Typeof
+                | Self::Isarray
+                | Self::Split
+                | Self::Patsplit
+                | Self::Match
+                | Self::Asort
+                | Self::Asorti
+        )
+    }
+
     pub fn all() -> impl Iterator<Item = Self> {
         (0..=u8::MAX).map_while(|n| Self::try_from(n).ok())
     }
