@@ -108,6 +108,7 @@ impl TypedPlace {
         if let Some(reg) = code.get_local_arg(usr) {
             Self(Arg { reg }, PlaceTy::Reg)
         } else {
+            code.symbols.mark_global(usr);
             Self(Arg { usr }, PlaceTy::UserVal)
         }
     }

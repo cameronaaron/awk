@@ -28,8 +28,8 @@ use std::{
 use bumpalo::{Bump, collections::Vec};
 use minrx::RegexError;
 use parser::{
-    AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
-    StaticInterner, Variable,
+    AriadneSpan, BuiltinFunction, Command, FileCache, Identifier, MetaId, MetadataStore,
+    Redirection, Span, StaticInterner, Variable,
 };
 pub use printf::FormatError;
 use rc_vec::RcVec;
@@ -45,7 +45,7 @@ use crate::{
     },
     vm::{
         io::{IoRequest, IoResponse, StreamId},
-        symbols::Record,
+        symbols::{Record, Symbol},
         types::Value,
     },
 };
@@ -219,10 +219,18 @@ struct Place {
 
 impl<'a> Interpreter<'a> {
     pub fn new(mode: ExecMode, code: CodeGen<'a>, metadata: MetadataStore<AriadneSpan>) -> Self {
+        let mut symbols = code.symbols;
+        if mode != ExecMode::Posix {
+            symbols.procinfo = Value::empty_array();
+            if symbols.is_used(BuiltInVar::Procinfo) {
+                symbols.set_procinfo_fs(BuiltInVar::Fs);
+                symbols.define_unlexed_builtins();
+            }
+        }
         Self {
             ctx: Task::empty(),
             global_reg_hwm: code.regs.hwm,
-            symbols: code.symbols,
+            symbols,
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
@@ -251,6 +259,56 @@ impl<'a> Interpreter<'a> {
                 .into_iter()
                 .map(|(name, value)| (name, Value::new_input_string(value.as_slice().into())));
             self.symbols.environ = Value::new_array(vars.collect());
+        }
+    }
+
+    pub fn set_procinfo<S: AsRef<[u8]>>(
+        &mut self,
+        argv: impl IntoIterator<Item = S>,
+        ids: impl FnOnce() -> StdVec<(String, u32)>,
+    ) {
+        if self.mode == ExecMode::Posix || !self.symbols.is_used(BuiltInVar::Procinfo) {
+            return;
+        }
+        let argv = argv.into_iter().enumerate().map(|(i, arg)| {
+            let arg = Value::new_string(arg.as_ref().into());
+            (i.to_string().into_bytes(), arg)
+        });
+        let kind = |var| match var {
+            Symbol::BuiltIn(var) if !var.is_always_scalar() => "array",
+            Symbol::User(var) if self.symbols.user(var).is_untyped() => "untyped",
+            Symbol::BuiltIn(_) | Symbol::User(_) => "scalar",
+        };
+        let identifiers = BuiltinFunction::all()
+            .map(|fun| (fun.to_string().into_bytes(), "builtin"))
+            .chain(self.symbols.function_names().map(|name| (name, "user")))
+            .chain(
+                self.symbols
+                    .global_vars()
+                    .map(|(name, var)| (name, kind(var))),
+            )
+            .chain([
+                (b"SYMTAB".to_vec(), "array"),
+                (b"FUNCTAB".to_vec(), "array"),
+            ])
+            .map(|(name, kind)| (name, Value::new_str(kind.as_bytes())));
+        let platform = if cfg!(windows) { "mingw" } else { "posix" };
+        let info = [
+            ("argv", Value::new_array(argv.collect())),
+            ("identifiers", Value::new_array(identifiers.collect())),
+            ("platform", Value::new_str(platform.as_bytes())),
+            ("strftime", Value::new_str(b"%a %b %e %H:%M:%S %Z %Y")),
+            (
+                "version",
+                Value::new_str(env!("CARGO_PKG_VERSION").as_bytes()),
+            ),
+        ];
+        for (key, value) in info {
+            self.symbols.procinfo.array_insert(key.into(), value);
+        }
+        for (key, id) in ids() {
+            let id = Value::new_num(f64::from(id));
+            self.symbols.procinfo.array_insert(key.into_bytes(), id);
         }
     }
 }
@@ -712,7 +770,13 @@ impl<'a> Interpreter<'a> {
     pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
         let val = Value::new_input_string(value.into());
         match BuiltInVar::try_from(&var) {
-            Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
+            Ok(sys)
+                if !sys.is_always_scalar()
+                    && (matches!(sys, BuiltInVar::Symtab | BuiltInVar::Functab)
+                        || self.symbols.get_btin(sys).is_array()) =>
+            {
+                Err(AssignError::Array(sys.to_string()))
+            }
             Ok(sys) => {
                 // Only an invalid value fails here, and the error says so
                 // without pointing into the program.
@@ -725,6 +789,7 @@ impl<'a> Interpreter<'a> {
             )),
             Err(ident) => {
                 let var = self.symbols.register_user_var(ident);
+                self.symbols.mark_global(var);
                 *self.symbols.user_mut(var) = val;
                 Ok(())
             }
@@ -775,6 +840,9 @@ impl<'a> Interpreter<'a> {
             _ => {}
         }
         *self.symbols.get_btin_mut(sys) = val;
+        if self.mode != ExecMode::Posix && self.symbols.is_used(BuiltInVar::Procinfo) {
+            self.symbols.set_procinfo_fs(sys);
+        }
         Ok(())
     }
 

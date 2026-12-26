@@ -18,7 +18,7 @@ use std::{
     ops::Deref,
 };
 
-use derive_more::{Debug, Display};
+use derive_more::{Debug, Display, TryFrom};
 use parser::{BuiltinFunction, Command, Identifier, PlacingFunction, Redirection, Variable};
 
 /// The bit width (size) of a register offset. That is, `2^RegWidth - 1` is the amount of
@@ -195,8 +195,9 @@ const fn var_n(variable: Variable) -> u32 {
 
 /// A list of built-in variables that have a static place into the symbol table.
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, Display, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Display, PartialEq, Eq, TryFrom)]
 #[display(rename_all = "UPPERCASE")]
+#[try_from(repr)]
 pub enum BuiltInVar {
     Nr = var_n(Variable::Nr),
     Nf = var_n(Variable::Nf),
@@ -305,6 +306,10 @@ impl From<PlaceTy> for ArgTy {
 }
 
 impl BuiltInVar {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (Self::Nr as u32..).map_while(|n| Self::try_from(n).ok())
+    }
+
     pub const fn is_always_scalar(self) -> bool {
         !matches!(
             self,

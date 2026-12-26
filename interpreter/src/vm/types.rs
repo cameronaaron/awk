@@ -353,6 +353,10 @@ impl<'a> Value<'a> {
         self.0.array_len()
     }
 
+    pub const fn is_untyped(&self) -> bool {
+        matches!(self, Self(AwkValue::Untyped))
+    }
+
     pub const fn is_array(&self) -> bool {
         matches!(self, Self(AwkValue::Array(_)))
     }

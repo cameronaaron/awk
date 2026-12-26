@@ -27,7 +27,9 @@ use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 use crate::{
     cli::{Args, KeyValue},
     event::AwkRt,
-    utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err},
+    utils::{
+        AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err, process_ids,
+    },
 };
 
 fn main() {
@@ -154,6 +156,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         }
     }
     intrp.set_environ(|| vars_os().map(|(k, v)| (k.into_encoded_bytes(), v.into_encoded_bytes())));
+    intrp.set_procinfo(args_os().map(OsString::into_encoded_bytes), process_ids);
     let name = program_name();
     intrp.set_argv(
         once(name.as_os_str())

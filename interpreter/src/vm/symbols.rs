@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-//! TODO: `SYMTAB`, `FUNCTAB`, `PROCINFO` magic, auto-set variables.
+//! TODO: `SYMTAB`, `FUNCTAB` magic, auto-set variables.
 
 use std::{iter::once, mem::take};
 
@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use crate::{
     ExecMode, exactly_one_char,
-    ir::{BuiltInVar, UserNonLocal},
+    ir::{BuiltInVar, IxWidth, UserNonLocal},
     vm::{
         Function, regex,
         types::{ArrayMap, Value},
@@ -34,8 +34,9 @@ pub struct SymbolTable<'a> {
     pub(super) user: RawSymbolTable<'a, Value<'a>>,
     pub(super) functions: RawSymbolTable<'a, Option<Function>>,
     used_builtins: u32,
-    // Built-in variables as dedicated fields. `PROCINFO`, `SYMTAB`, and `FUNCTAB`
-    // are intentionally omitted — they will be separate instructions.
+    globals: Vec<bool>,
+    // Built-in variables as dedicated fields. `SYMTAB` and `FUNCTAB` are
+    // intentionally omitted — they will be separate instructions.
     /// Number of elements in `ARGV`. Set from the CLI at startup; the program may
     /// change it to add/drop input files.
     pub(super) argc: Value<'a>,
@@ -84,6 +85,7 @@ pub struct SymbolTable<'a> {
     /// GNU extension: working precision for arbitrary-precision floats. Default
     /// `53`.
     pub(super) prec: Value<'a>,
+    pub(super) procinfo: Value<'a>,
     /// GNU extension: rounding mode for arbitrary-precision arithmetic. Default
     /// `"N"` (IEEE-754 roundTiesToEven).
     pub(super) roundmode: Value<'a>,
@@ -103,6 +105,12 @@ pub struct SymbolTable<'a> {
     /// GNU extension: gettext text domain for localized strings. Default
     /// `"messages"`.
     pub(super) textdomain: Value<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Symbol {
+    User(UserNonLocal),
+    BuiltIn(BuiltInVar),
 }
 
 // TODO: variable `NF` should probably live here. Maybe this should just live
@@ -180,6 +188,7 @@ impl<'a> SymbolTable<'a> {
             user: RawSymbolTable::new_in(arena),
             functions: RawSymbolTable::new_in(arena),
             used_builtins: 0,
+            globals: Vec::new(),
             // Static / well-known defaults; I/O-driven values stay at their
             // pre-input zeros/empties until the reader wires them up.
             argc: Value::new_int(0),
@@ -201,6 +210,7 @@ impl<'a> SymbolTable<'a> {
             ofs: Value::new_str(b" "),
             ors: Value::new_str(b"\n"),
             prec: Value::new_int(53),
+            procinfo: Value::new_untyped(),
             roundmode: Value::new_str(b"N"),
             rs: Value::new_str(b"\n"),
             rt: Value::new_str(b""),
@@ -290,6 +300,70 @@ impl<'a> SymbolTable<'a> {
         self.user.get_id(name)
     }
 
+    pub fn mark_global(&mut self, var: UserNonLocal) {
+        let ix = var.0 as usize;
+        if ix >= self.globals.len() {
+            self.globals.resize(ix + 1, false);
+        }
+        self.globals[ix] = true;
+    }
+
+    pub(super) fn define_unlexed_builtins(&mut self) {
+        let defaults = [
+            ("BINMODE", self.binmode.clone()),
+            ("CONVFMT", self.convfmt.clone()),
+            ("ERRNO", self.errno.clone()),
+            ("IGNORECASE", self.ignorecase.clone()),
+            ("LINT", self.lint.clone()),
+            ("PREC", self.prec.clone()),
+            ("ROUNDMODE", self.roundmode.clone()),
+            ("TEXTDOMAIN", self.textdomain.clone()),
+        ];
+        for (name, value) in defaults {
+            let var = self.register_user_var(Identifier {
+                namespace: StaticInterner::awk_ident(),
+                literal: StaticInterner::intern_ident(name),
+            });
+            *self.user_mut(var) = value;
+            self.mark_global(var);
+        }
+    }
+
+    pub(super) fn global_vars(&self) -> impl Iterator<Item = (Vec<u8>, Symbol)> {
+        let builtins = BuiltInVar::all()
+            .filter(|var| !matches!(var, BuiltInVar::Symtab | BuiltInVar::Functab))
+            .map(|var| (var.to_string().into_bytes(), Symbol::BuiltIn(var)));
+        let user = self
+            .user
+            .0
+            .keys()
+            .zip(&self.globals)
+            .enumerate()
+            .filter(|(_, (_, global))| **global)
+            .map(|(ix, (&ident, _))| {
+                let var = UserNonLocal(ix as IxWidth);
+                (qualified_name(ident), Symbol::User(var))
+            })
+            .filter(|(name, _)| !name.starts_with(b"@"));
+        user.chain(builtins)
+    }
+
+    pub(super) fn set_procinfo_fs(&mut self, var: BuiltInVar) {
+        let name: &'static [u8] = match var {
+            BuiltInVar::Fs => b"FS",
+            BuiltInVar::Fpat => b"FPAT",
+            BuiltInVar::Fieldwidths => b"FIELDWIDTHS",
+            _ => return,
+        };
+        self.procinfo
+            .array_insert(b"FS".into(), Value::new_str(name));
+    }
+
+    pub(super) fn function_names(&self) -> impl Iterator<Item = Vec<u8>> {
+        let defined = self.functions.0.iter().filter(|(_, fun)| fun.is_some());
+        defined.map(|(&ident, _)| qualified_name(ident))
+    }
+
     pub const fn mark_used(&mut self, var: BuiltInVar) {
         self.used_builtins |= 1 << var as u32;
     }
@@ -318,6 +392,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
             BuiltInVar::Environ => &self.environ,
+            BuiltInVar::Procinfo => &self.procinfo,
             _ => todo!(),
         }
     }
@@ -342,9 +417,20 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
             BuiltInVar::Environ => &mut self.environ,
+            BuiltInVar::Procinfo => &mut self.procinfo,
             _ => todo!(),
         }
     }
+}
+
+fn qualified_name(Identifier { namespace, literal }: Identifier) -> Vec<u8> {
+    let mut name = Vec::new();
+    if namespace != StaticInterner::awk_ident() {
+        StaticInterner::resolve_ident(namespace, |s| name.extend_from_slice(s.as_bytes()));
+        name.extend_from_slice(b"::");
+    }
+    StaticInterner::resolve_ident(literal, |s| name.extend_from_slice(s.as_bytes()));
+    name
 }
 
 impl Record {

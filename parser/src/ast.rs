@@ -7,7 +7,7 @@ use std::{fmt::Debug, vec::Vec as StdVec};
 
 use ahash::RandomState;
 use bumpalo::{Bump, boxed::Box, collections::Vec};
-use derive_more::Display;
+use derive_more::{Display, TryFrom};
 use either::Either;
 use hashbrown::HashMap;
 use lexer::{BlobId, IdentId, Span, Token};
@@ -299,8 +299,9 @@ pub struct Function<'a> {
 /// An exhaustive list of built-in functions, as they have special grammar and
 /// semantics (of course they do).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Display)]
+#[derive(Debug, Clone, Copy, Display, TryFrom)]
 #[display(rename_all = "lowercase")]
+#[try_from(repr)]
 pub enum BuiltinFunction {
     Length,
     Substr,
@@ -340,6 +341,12 @@ pub enum BuiltinFunction {
     Compl,
     Lshift,
     Rshift,
+}
+
+impl BuiltinFunction {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..=u8::MAX).map_while(|n| Self::try_from(n).ok())
+    }
 }
 
 /// A subset of [`BuiltinFunction`] whose last argument is passed by-reference

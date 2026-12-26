@@ -3012,7 +3012,7 @@ fn environ_is_an_ordinary_array() {
 
 #[test]
 fn assigning_to_a_built_in_array_is_fatal() {
-    for name in ["ENVIRON", "ARGV"] {
+    for name in ["ENVIRON", "ARGV", "PROCINFO"] {
         for program in [
             format!("BEGIN {{ {name} = 1 }}"),
             format!("BEGIN {{ {name}++ }}"),
@@ -3024,8 +3024,129 @@ fn assigning_to_a_built_in_array_is_fatal() {
             assert!(!result.stderr_str().contains("panicked"), "{program}");
         }
     }
+    for name in ["ENVIRON", "PROCINFO", "SYMTAB", "FUNCTAB"] {
+        ucmd()
+            .args(&["-v", &format!("{name}=1"), "BEGIN {}"])
+            .fails_with_code(2)
+            .stderr_contains(name);
+    }
+}
+
+#[test]
+fn procinfo_fs_names_the_splitting_variable() {
     ucmd()
-        .args(&["-v", "ENVIRON=1", "BEGIN {}"])
-        .fails_with_code(2)
-        .stderr_contains("ENVIRON");
+        .arg(
+            r#"BEGIN {
+                print PROCINFO["FS"]
+                FPAT = "a"; print PROCINFO["FS"]
+                FIELDWIDTHS = "1 2"; print PROCINFO["FS"]
+                PROCINFO["FS"] = "zz"; print PROCINFO["FS"]
+                FS = FS; print PROCINFO["FS"]
+                delete PROCINFO; FPAT = "a"
+                for (k in PROCINFO) print k, PROCINFO[k]
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("FS\nFPAT\nFIELDWIDTHS\nzz\nFS\nFS FPAT\n");
+    ucmd()
+        .args(&["-v", "FPAT=x", r#"BEGIN { print PROCINFO["FS"] }"#])
+        .succeeds()
+        .stdout_only("FPAT\n");
+}
+
+#[test]
+fn procinfo_argv_is_the_unparsed_command_line() {
+    ucmd()
+        .args(&["-F:", "-v", "x=1", "--"])
+        .arg(
+            r#"BEGIN {
+                ARGV[1] = "changed"
+                n = length(PROCINFO["argv"])
+                for (i = 1; i < 5; i++) print PROCINFO["argv"][i]
+                print n, PROCINFO["argv"][n - 1], typeof(PROCINFO["argv"][n - 1])
+            }"#,
+        )
+        .arg("12")
+        .succeeds()
+        .stdout_only("-F:\n-v\nx=1\n--\n7 12 string\n");
+}
+
+#[test]
+fn procinfo_identifiers_lists_names_by_kind() {
+    ucmd()
+        .args(&["-v", "set=3"])
+        .arg(
+            r#"function foo(param) { param = 1 }
+            BEGIN {
+                n = split_names("foo length set used NR ENVIRON param nope")
+            }
+            function split_names(s,    i, w, k) {
+                while (s != "") {
+                    i = index(s, " ")
+                    w = i ? substr(s, 1, i - 1) : s
+                    s = i ? substr(s, i + 1) : ""
+                    k = w in PROCINFO["identifiers"] ? PROCINFO["identifiers"][w] : "-"
+                    print w, k
+                }
+                return used
+            }"#,
+        )
+        .succeeds()
+        .stdout_only(
+            "foo user\nlength builtin\nset scalar\nused untyped\nNR scalar\nENVIRON array\n\
+             param -\nnope -\n",
+        );
+}
+
+#[test]
+fn procinfo_describes_the_process() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                print PROCINFO["strftime"]
+                print typeof(PROCINFO["version"]), typeof(PROCINFO["platform"])
+                print typeof(PROCINFO["pid"]), (PROCINFO["pid"] > 0), ("nope" in PROCINFO)
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("%a %b %e %H:%M:%S %Z %Y\nstring string\nnumber 1 0\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn procinfo_has_the_ids_of_the_process() {
+    let id = |flag| {
+        let out = std::process::Command::new("id").arg(flag).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    ucmd()
+        .arg(r#"BEGIN { print PROCINFO["uid"]; print PROCINFO["gid"] }"#)
+        .succeeds()
+        .stdout_only(format!("{}{}", id("-ru"), id("-rg")));
+    ucmd()
+        .arg(r#"BEGIN { print PROCINFO["euid"]; print PROCINFO["egid"] }"#)
+        .succeeds()
+        .stdout_only(format!("{}{}", id("-u"), id("-g")));
+    ucmd()
+        .arg(r#"BEGIN { print PROCINFO["ppid"] }"#)
+        .succeeds()
+        .stdout_only(format!("{}\n", std::process::id()));
+}
+
+#[test]
+fn procinfo_is_an_ordinary_variable_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[mode, "-v", "PROCINFO=1"])
+            .arg(r#"BEGIN { print PROCINFO; FS = ","; print PROCINFO }"#)
+            .succeeds()
+            .stdout_only("1\n1\n");
+        ucmd()
+            .args(&[mode, r#"BEGIN { PROCINFO["x"]; print length(PROCINFO) }"#])
+            .succeeds()
+            .stdout_only("1\n");
+        ucmd()
+            .args(&[mode, "BEGIN { ENVIRON = 1 }"])
+            .fails_with_code(2);
+    }
 }
