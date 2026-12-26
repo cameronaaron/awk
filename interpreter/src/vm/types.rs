@@ -22,7 +22,10 @@ use parser::{BlobId, StaticInterner};
 use rc_vec::{RcVec, unique_rc::UniqRc};
 use smallvec::SmallVec;
 
-use crate::{ExecMode, vm::regex};
+use crate::{
+    ExecMode,
+    vm::{regex, sort::SortOrder},
+};
 
 #[inline(always)]
 const fn likely(b: bool) -> bool {
@@ -289,6 +292,13 @@ impl<'a> Value<'a> {
         )
     }
 
+    pub const fn is_number(&self) -> bool {
+        matches!(
+            self.0,
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_)
+        )
+    }
+
     #[inline(always)]
     pub fn string_size_hint(&self) -> usize {
         self.0.string_size_hint()
@@ -385,8 +395,15 @@ impl<'a> Value<'a> {
         self.0.array_elem_aoa(key)
     }
 
-    pub fn array_keys(&mut self) -> Option<Self> {
-        self.0.array_keys()
+    pub(super) fn array_keys(&mut self, order: Option<SortOrder>) -> Option<Self> {
+        self.0.array_keys(order)
+    }
+
+    pub fn peek_array_elem(&self, key: &[u8]) -> Option<Self> {
+        match &self.0 {
+            AwkValue::Array(arr) => arr.borrow().get(key).cloned(),
+            _ => None,
+        }
     }
 
     /// The `i`th key of a value made by [`Self::array_keys`].
@@ -532,14 +549,16 @@ impl<'a> AwkValue<'a> {
         self.as_array().map(|arr| arr.borrow().get(key).is_some())
     }
 
-    // TODO: sort by `PROCINFO["sorted_in"]` once `PROCINFO` exists.
-    fn array_keys(&mut self) -> Option<Value<'a>> {
+    fn array_keys(&mut self, order: Option<SortOrder>) -> Option<Value<'a>> {
         let arr = self.as_array()?;
-        let keys = arr
-            .borrow()
-            .keys()
-            .map(|key| Value::new_string(key.as_slice().into()))
-            .collect();
+        let arr = arr.borrow();
+        let keys = match order {
+            Some(order) => order.sorted_keys(&arr).into(),
+            None => arr
+                .keys()
+                .map(|key| Value::new_string(key.as_slice().into()))
+                .collect(),
+        };
         Some(Value(Self::Keys(keys)))
     }
 

@@ -3150,3 +3150,112 @@ fn procinfo_is_an_ordinary_variable_in_posix_mode() {
             .fails_with_code(2);
     }
 }
+
+const SORT_DATA: &str = r#"
+function show(order,    k) {
+    PROCINFO["sorted_in"] = order
+    for (k in a) printf "%s ", k
+    print ""
+}
+BEGIN {
+    a[10] = "b"; a[9] = "a"; a["x"] = 3; a["B"] = 20; a["b"] = "10"; a[""] = ""
+    a["-1"] = 1; a["1e1"] = 2; a["sub"][1] = 1; a["z2"][1] = 1; a["+10"] = 3
+}
+"#;
+
+#[test]
+fn sorted_in_orders_for_in_loops() {
+    for (order, asc) in [
+        ("ind_str", " +10 -1 10 1e1 9 B b sub x z2 "),
+        ("ind_num", "-1  B b sub x z2 9 +10 10 1e1 "),
+        ("val_type", "-1 1e1 +10 x B  b 9 10 sub z2 "),
+        ("val_str", " -1 b 1e1 B +10 x 9 10 sub z2 "),
+        ("val_num", " 9 10 -1 1e1 +10 x b B sub z2 "),
+    ] {
+        let mut desc: Vec<_> = asc.strip_suffix(' ').unwrap().split(' ').collect();
+        desc.reverse();
+        ucmd()
+            .arg(format!(
+                r#"{SORT_DATA} BEGIN {{ show("@{order}_asc"); show("@{order}_desc") }}"#
+            ))
+            .succeeds()
+            .stdout_only(format!("{asc}\n{} \n", desc.join(" ")));
+    }
+}
+
+#[test]
+fn sorted_in_orders_infinities_nan_and_unset_values() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                a["nan"] = +"+nan"; a["inf"] = +"+inf"; a["ninf"] = -"+inf"
+                a["zero"] = 0; a["unset"]; a["re"] = @/b/; a["s0"] = "0"; a["f"] = 1.5
+                PROCINFO["sorted_in"] = "@val_num_asc"
+                for (k in a) printf "%s ", k
+                PROCINFO["sorted_in"] = "@val_type_asc"
+                for (k in a) printf "%s ", k
+                print ""
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("ninf unset s0 zero re f inf nan ninf unset zero f inf nan s0 re \n");
+}
+
+#[test]
+fn sorted_in_applies_to_subarrays_and_is_read_when_the_loop_starts() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                PROCINFO["sorted_in"] = "@ind_num_desc"
+                a["x"][1]; a["x"][2]; a["x"][3]
+                for (k in a["x"]) {
+                    PROCINFO["sorted_in"] = "@ind_num_asc"
+                    delete a["x"][2]
+                    print k
+                }
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("3\n2\n1\n");
+}
+
+#[test]
+fn for_in_does_not_create_sorted_in() {
+    ucmd()
+        .arg(r#"BEGIN { a[1]; for (k in a); print ("sorted_in" in PROCINFO) }"#)
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn sorted_in_accepts_no_order() {
+    for order in ["\"\"", "\"@unsorted\""] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ PROCINFO["sorted_in"] = {order}; a[1]; a[2]; for (k in a) n += k; print n }}"#
+            ))
+            .succeeds()
+            .stdout_only("3\n");
+    }
+}
+
+#[test]
+fn sorted_in_rejects_an_unknown_order() {
+    for order in ["\"@bogus\"", "\"@IND_STR_ASC\"", "\"nofunc\"", "3"] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ PROCINFO["sorted_in"] = {order}; a[1]; a[2]; for (k in a) print k }}"#
+            ))
+            .fails_with_code(2)
+            .no_stdout();
+    }
+}
+
+#[test]
+fn sorted_in_is_ignored_in_posix_mode() {
+    ucmd()
+        .args(&["--posix"])
+        .arg(r#"BEGIN { PROCINFO["sorted_in"] = "@bogus"; a[1]; for (k in a) print k }"#)
+        .succeeds()
+        .stdout_only("1\n");
+}

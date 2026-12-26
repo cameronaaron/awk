@@ -92,6 +92,8 @@ pub enum InterpreterError {
     NegativeField(AriadneSpan, i32),
     #[error("Attempted to use negative value `{1}` in a bitwise operation!")]
     NegativeBitwiseOperand(AriadneSpan, String),
+    #[error("TODO")]
+    UnknownSortOrder(AriadneSpan, String),
     #[error("{1}")]
     Printf(AriadneSpan, FormatError),
     #[error("{1}")]
@@ -111,6 +113,7 @@ impl InterpreterError {
             | Self::ScalarUseOfArrary(span)
             | Self::DivByZeroAttempted(span, _)
             | Self::UnknownIndFunction(span, _)
+            | Self::UnknownSortOrder(span, _)
             | Self::RecursionDepth(span)
             | Self::ArityMismatch(span, _, _)
             | Self::UnknownFunction(span)
@@ -137,6 +140,7 @@ impl Diagnostic for InterpreterError {
             | &Self::ScalarUseOfArrary(AriadneSpan(_, span))
             | &Self::DivByZeroAttempted(AriadneSpan(_, span), _)
             | &Self::UnknownIndFunction(AriadneSpan(_, span), _)
+            | &Self::UnknownSortOrder(AriadneSpan(_, span), _)
             | &Self::RecursionDepth(AriadneSpan(_, span))
             | &Self::ArityMismatch(AriadneSpan(_, span), _, _)
             | &Self::UnknownFunction(AriadneSpan(_, span))

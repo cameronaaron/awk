@@ -14,12 +14,14 @@
 pub mod io;
 mod printf;
 mod regex;
+mod sort;
 mod symbols;
 #[cfg(test)]
 mod tests;
 pub mod types;
 
 use std::{
+    borrow::Cow,
     mem::{self, MaybeUninit},
     ops::Range,
     vec::Vec as StdVec,
@@ -45,6 +47,7 @@ use crate::{
     },
     vm::{
         io::{IoRequest, IoResponse, StreamId},
+        sort::SortOrder,
         symbols::{Record, Symbol},
         types::Value,
     },
@@ -600,7 +603,7 @@ impl<'a> Interpreter<'a> {
                     self.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
                 }
                 Instruction::ForInKeys { dest, arg, ty } => {
-                    let keys = self.get_array(Place::new(arg, ty), metadata, Value::array_keys)?;
+                    let keys = self.for_in_keys(Place::new(arg, ty), metadata)?;
                     self.write_reg(dest, keys);
                 }
                 Instruction::ForInNext { cond, key, keys, idx } => {
@@ -883,6 +886,29 @@ impl<'a> Interpreter<'a> {
     #[inline(always)]
     fn read_reg_range(&self, src: Range<Reg>) -> &[Value<'a>] {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
+    }
+
+    fn for_in_keys(&mut self, place: Place, metadata: &[MetaId]) -> Result<Value<'a>> {
+        let sorted_in = match self.mode {
+            ExecMode::Posix => None,
+            _ => self.symbols.procinfo.peek_array_elem(b"sorted_in"),
+        };
+        let name = match &sorted_in {
+            Some(name) if name.is_array() => None,
+            Some(name) => Some(name.to_bytes()),
+            None => Some(Cow::default()),
+        };
+        let order = name.as_deref().and_then(SortOrder::parse);
+        let keys = self.get_array(place, metadata, |arr| arr.array_keys(order))?;
+        let known = order.is_some() || matches!(name.as_deref(), Some(b"" | b"@unsorted"));
+        if known || keys.key_at(0).is_none() {
+            return Ok(keys);
+        }
+        let name = String::from_utf8_lossy(name.as_deref().unwrap_or_default());
+        Err(InterpreterError::UnknownSortOrder(
+            self.get_span(metadata),
+            name.into_owned(),
+        ))
     }
 
     fn ret(&mut self, val: Value<'a>) {
