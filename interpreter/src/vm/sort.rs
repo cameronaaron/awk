@@ -3,9 +3,16 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-use std::{borrow::Cow, cmp::Ordering};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    mem::{swap, take},
+};
 
-use crate::vm::types::{ArrayMap, Value, str_to_num};
+use crate::{
+    ir::UserNonLocal,
+    vm::types::{ArrayMap, Value, str_to_num},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SortOrder {
@@ -118,6 +125,79 @@ impl SortKey<'_, '_> {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Sorter<'a> {
+    pub(super) fun: UserNonLocal,
+    entries: Vec<(Value<'a>, Value<'a>)>,
+    from: Vec<usize>,
+    into: Vec<usize>,
+    width: usize,
+    left: usize,
+    mid: usize,
+    right: usize,
+    end: usize,
+    comparing: bool,
+}
+
+impl<'a> Sorter<'a> {
+    pub(super) fn new(fun: UserNonLocal, entries: Vec<(Value<'a>, Value<'a>)>) -> Self {
+        let len = entries.len();
+        Self {
+            fun,
+            entries,
+            from: (0..len).collect(),
+            into: Vec::with_capacity(len),
+            width: 1,
+            left: 0,
+            mid: 1.min(len),
+            right: 1.min(len),
+            end: 2.min(len),
+            comparing: false,
+        }
+    }
+
+    pub(super) fn next_comparison(&mut self, last: &Value<'a>) -> Option<[Value<'a>; 4]> {
+        if take(&mut self.comparing) {
+            let next = if last.to_num() > 0. {
+                &mut self.right
+            } else {
+                &mut self.left
+            };
+            self.into.push(self.from[*next]);
+            *next += 1;
+        }
+        while self.left == self.mid || self.right == self.end {
+            self.into.extend_from_slice(&self.from[self.left..self.mid]);
+            self.into
+                .extend_from_slice(&self.from[self.right..self.end]);
+
+            let len = self.from.len();
+            if self.end == len {
+                swap(&mut self.from, &mut self.into);
+                self.into.clear();
+                self.width *= 2;
+                self.end = 0;
+                if self.width >= len {
+                    return None;
+                }
+            }
+            self.left = self.end;
+            self.mid = (self.left + self.width).min(len);
+            self.right = self.mid;
+            self.end = (self.mid + self.width).min(len);
+        }
+        self.comparing = true;
+        let (i1, v1) = self.entries[self.from[self.left]].clone();
+        let (i2, v2) = self.entries[self.from[self.right]].clone();
+        Some([i1, v1, i2, v2])
+    }
+
+    pub(super) fn keys(&self) -> Vec<Value<'a>> {
+        let key = |&i: &usize| self.entries[i].0.clone();
+        self.from.iter().map(key).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +235,27 @@ mod tests {
         ];
         assert!(texts.is_sorted_by(|a, b| text_rank(a) <= text_rank(b)));
         assert!(text_rank(b"abcdefgh") < text_rank(b"abcdefgi"));
+    }
+
+    #[test]
+    fn sorter_is_a_stable_sort_that_skips_needless_comparisons() {
+        for len in 0..70_i32 {
+            let value = |i: i32| (i * 7919 % 31) / 2;
+            let entries = (0..len)
+                .map(|i| (Value::new_int(i), Value::new_int(value(i))))
+                .collect();
+            let mut sorter = Sorter::new(UserNonLocal(0), entries);
+            let mut last = Value::new_untyped();
+            let mut comparisons = 0;
+            while let Some([_, v1, _, v2]) = sorter.next_comparison(&last) {
+                last = &v1 - &v2;
+                comparisons += 1;
+            }
+            let mut expected: Vec<_> = (0..len).collect();
+            expected.sort_by_key(|&i| value(i));
+            let actual: Vec<_> = sorter.keys().iter().map(Value::to_int).collect();
+            assert_eq!(actual, expected);
+            assert!(comparisons <= len * (32 - len.leading_zeros() as i32));
+        }
     }
 }

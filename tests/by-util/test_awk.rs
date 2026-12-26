@@ -3259,3 +3259,92 @@ fn sorted_in_is_ignored_in_posix_mode() {
         .succeeds()
         .stdout_only("1\n");
 }
+
+#[test]
+fn sorted_in_calls_a_comparison_function() {
+    ucmd()
+        .arg(
+            r#"function desc(i1, v1, i2, v2) { return i2 - i1 }
+            function by_len(i1, v1, i2, v2) { v1["seen"]; v2["seen"]; return length(v2) - length(v1) }
+            function kinds(i1, v1, i2, v2) { print typeof(i1), typeof(v1); return 0 }
+            BEGIN {
+                for (i = 1; i <= 100; i++) a[i * 37 % 101]
+                PROCINFO["sorted_in"] = "awk::desc"
+                last = 101
+                for (k in a) { if (k + 0 != last - 1) print "bad", k; last = k; n++ }
+                print n, last
+                b["x"][1]; b["y"][1]; b["y"][2]; b["y"][3]
+                PROCINFO["sorted_in"] = "by_len"
+                for (k in b) print k, ("seen" in b[k])
+                c[1] = 5; c[2] = 6
+                PROCINFO["sorted_in"] = "kinds"
+                for (k in c) m += k
+                print m
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("100 1\ny 1\nx 1\nstring number\n3\n");
+}
+
+#[test]
+fn sorted_in_comparison_function_may_loop_and_print() {
+    ucmd()
+        .arg(
+            r#"function outer(i1, v1, i2, v2,    k, s) {
+                PROCINFO["sorted_in"] = "inner"
+                for (k in t) s = s k
+                PROCINFO["sorted_in"] = "outer"
+                if (s != "321") print "bad", s
+                printf "%070000d\n", 0
+                return i1 - i2
+            }
+            function inner(i1, v1, i2, v2) { return i2 - i1 }
+            BEGIN {
+                t[1]; t[2]; t[3]; a[3]; a[1]; a[2]; a[5]; a[4]
+                PROCINFO["sorted_in"] = "outer"
+                for (k in a) print "key", k
+            }"#,
+        )
+        .succeeds()
+        .stdout_str_check(|s| {
+            let keys: Vec<_> = s.lines().filter(|l| !l.starts_with('0')).collect();
+            keys == ["key 1", "key 2", "key 3", "key 4", "key 5"]
+        });
+}
+
+#[test]
+fn a_comparison_function_cannot_leave_the_rule() {
+    for (function, body) in [
+        ("", "next"),
+        ("", "nextfile"),
+        ("", "exit"),
+        ("", "exit 3"),
+        ("function leave() { next }", "leave()"),
+    ] {
+        let result = ucmd()
+            .arg(format!(
+                r#"{function}
+                function cmp(i1, v1, i2, v2) {{ {body} }}
+                {{ a[1]; a[2]; PROCINFO["sorted_in"] = "cmp"; for (k in a) print k }}
+                END {{ print "end" }}"#
+            ))
+            .pipe_in("x\n")
+            .fails_with_code(2);
+        result.no_stdout();
+        assert!(!result.stderr_str().contains("panicked"), "{body}");
+    }
+}
+
+#[test]
+fn a_comparison_function_may_run_in_a_function_that_leaves_the_rule() {
+    ucmd()
+        .arg(
+            r#"function cmp(i1, v1, i2, v2) { return i2 - i1 }
+            function show() { for (k in a) print k; next }
+            { a[1]; a[2]; PROCINFO["sorted_in"] = "cmp"; show(); print "no" }
+            END { print "end" }"#,
+        )
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("2\n1\nend\n");
+}

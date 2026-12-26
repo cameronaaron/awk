@@ -322,6 +322,10 @@ impl<'a> CodeGen<'a> {
 
                 // The keys are snapshotted up front, so the body may add or delete elements.
                 this.lower_for_in_keys(array, keys);
+                let args = this.regs.alloc_many_top(4);
+                let (first_arg, _) = args.as_range();
+                this.emit(Instruction::ForInSort { keys, args: first_arg });
+                this.regs.free_many(args);
                 this.lower_atom_into(&Atom::Integer(0), idx);
 
                 let loop_label = this.following_instr(0);

@@ -24,7 +24,10 @@ use smallvec::SmallVec;
 
 use crate::{
     ExecMode,
-    vm::{regex, sort::SortOrder},
+    vm::{
+        regex,
+        sort::{SortOrder, Sorter},
+    },
 };
 
 #[inline(always)]
@@ -57,6 +60,7 @@ enum AwkValue<'a> {
     Unassigned,
     /// The keys a `for (k in a)` loop visits. Only ever held in a register.
     Keys(Rc<[Value<'a>]>),
+    Sorter(Rc<RefCell<Sorter<'a>>>),
 }
 
 #[repr(transparent)]
@@ -399,9 +403,34 @@ impl<'a> Value<'a> {
         self.0.array_keys(order)
     }
 
+    pub(super) fn array_entries(&mut self) -> Option<Vec<(Self, Self)>> {
+        let arr = self.0.as_array()?;
+        let entries = arr
+            .borrow()
+            .iter()
+            .map(|(key, value)| (Self::new_string(key.as_slice().into()), value.clone()))
+            .collect();
+        Some(entries)
+    }
+
     pub fn peek_array_elem(&self, key: &[u8]) -> Option<Self> {
         match &self.0 {
             AwkValue::Array(arr) => arr.borrow().get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn new_keys(keys: Vec<Self>) -> Self {
+        Self(AwkValue::Keys(keys.into()))
+    }
+
+    pub(super) fn new_sorter(sorter: Sorter<'a>) -> Self {
+        Self(AwkValue::Sorter(Rc::new(RefCell::new(sorter))))
+    }
+
+    pub(super) fn as_sorter(&self) -> Option<Rc<RefCell<Sorter<'a>>>> {
+        match &self.0 {
+            AwkValue::Sorter(sorter) => Some(Rc::clone(sorter)),
             _ => None,
         }
     }
@@ -620,7 +649,7 @@ impl<'a> AwkValue<'a> {
             Self::StrNum(_) => b"strnum",
             Self::Regex(_) => b"regexp",
             Self::Array(_) => b"array",
-            Self::Untyped | Self::Keys(_) => b"untyped",
+            Self::Untyped | Self::Keys(_) | Self::Sorter(_) => b"untyped",
             Self::Unassigned => b"unassigned",
         };
         Self::Str(AwkStr::new(name))
@@ -856,9 +885,11 @@ impl Display for AwkValue<'_> {
             AwkValue::StrNum(s) => write!(f, "{}", String::from_utf8_lossy(&s.str)),
             AwkValue::Regex(s) => write!(f, "/{}/", String::from_utf8_lossy(s)),
             &AwkValue::Bool(AwkBool(b)) => write!(f, "{}", b as usize),
-            AwkValue::Array(_) | AwkValue::Untyped | AwkValue::Unassigned | AwkValue::Keys(_) => {
-                Ok(())
-            }
+            AwkValue::Array(_)
+            | AwkValue::Untyped
+            | AwkValue::Unassigned
+            | AwkValue::Keys(_)
+            | AwkValue::Sorter(_) => Ok(()),
         }
     }
 }

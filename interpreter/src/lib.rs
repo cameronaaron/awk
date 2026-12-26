@@ -94,6 +94,8 @@ pub enum InterpreterError {
     NegativeBitwiseOperand(AriadneSpan, String),
     #[error("TODO")]
     UnknownSortOrder(AriadneSpan, String),
+    #[error("TODO")]
+    LeftComparison(AriadneSpan),
     #[error("{1}")]
     Printf(AriadneSpan, FormatError),
     #[error("{1}")]
@@ -114,6 +116,7 @@ impl InterpreterError {
             | Self::DivByZeroAttempted(span, _)
             | Self::UnknownIndFunction(span, _)
             | Self::UnknownSortOrder(span, _)
+            | Self::LeftComparison(span)
             | Self::RecursionDepth(span)
             | Self::ArityMismatch(span, _, _)
             | Self::UnknownFunction(span)
@@ -141,6 +144,7 @@ impl Diagnostic for InterpreterError {
             | &Self::DivByZeroAttempted(AriadneSpan(_, span), _)
             | &Self::UnknownIndFunction(AriadneSpan(_, span), _)
             | &Self::UnknownSortOrder(AriadneSpan(_, span), _)
+            | &Self::LeftComparison(AriadneSpan(_, span))
             | &Self::RecursionDepth(AriadneSpan(_, span))
             | &Self::ArityMismatch(AriadneSpan(_, span), _, _)
             | &Self::UnknownFunction(AriadneSpan(_, span))

@@ -47,7 +47,7 @@ use crate::{
     },
     vm::{
         io::{IoRequest, IoResponse, StreamId},
-        sort::SortOrder,
+        sort::{SortOrder, Sorter},
         symbols::{Record, Symbol},
         types::Value,
     },
@@ -606,6 +606,22 @@ impl<'a> Interpreter<'a> {
                     let keys = self.for_in_keys(Place::new(arg, ty), metadata)?;
                     self.write_reg(dest, keys);
                 }
+                Instruction::ForInSort { keys, args } => {
+                    if let Some(sorter) = self.read_reg(keys).as_sorter() {
+                        let mut sorter = sorter.borrow_mut();
+                        if let Some(values) = sorter.next_comparison(self.read_reg(args)) {
+                            for (reg, value) in (args.0..).zip(values) {
+                                self.write_reg(Reg(reg), value);
+                            }
+                            self.user_call(args, args, Reg(args.0 + 4), sorter.fun, metadata)?;
+                            if let Some(frame) = self.ctx.frames.last_mut() {
+                                frame.ret_addr -= 1;
+                            }
+                            continue;
+                        }
+                        self.write_reg(keys, Value::new_keys(sorter.keys()));
+                    }
+                }
                 Instruction::ForInNext { cond, key, keys, idx } => {
                     let i = self.read_reg(idx).to_num() as usize;
                     match self.read_reg(keys).key_at(i) {
@@ -663,13 +679,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::IndirectCall { dest, start, end, name, ty } => {
                     let name = self.get_val(name, ty, metadata, Value::to_string)?;
-                    // TODO: Proper parsing, catch indirect calls to built-ins,
-                    //       native funs.
-                    let (namespace, literal) = name.split_once("::").unwrap_or(("awk", &name));
-                    let Some((name, _)) = self.symbols.functions.lookup(Identifier {
-                        namespace: StaticInterner::intern_ident(namespace),
-                        literal: StaticInterner::intern_ident(literal),
-                    }) else {
+                    let Some(name) = self.find_function(&name) else {
                         return Err(InterpreterError::UnknownIndFunction(
                             self.get_span(metadata),
                             name,
@@ -693,9 +703,11 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::Exit { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::to_int)?;
-                    return Ok(Signal::Terminal(CtrlSig::Exit(Some(val))));
+                    return self.leave_rule(CtrlSig::Exit(Some(val)), bytecode, metadata);
                 }
-                Instruction::ExitKeep => return Ok(Signal::Terminal(CtrlSig::Exit(None))),
+                Instruction::ExitKeep => {
+                    return self.leave_rule(CtrlSig::Exit(None), bytecode, metadata);
+                }
                 Instruction::Return { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
                     self.ret(val);
@@ -705,8 +717,10 @@ impl<'a> Interpreter<'a> {
                     self.ret(Value::new_unassigned());
                     continue;
                 }
-                Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
-                Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
+                Instruction::Next => return self.leave_rule(CtrlSig::Next, bytecode, metadata),
+                Instruction::NextFile => {
+                    return self.leave_rule(CtrlSig::NextFile, bytecode, metadata);
+                }
                 Instruction::GetlineInput { .. } => todo!(),
                 Instruction::GetlineFile { .. } => todo!(),
                 Instruction::GetlinePipe { .. } => todo!(),
@@ -888,6 +902,15 @@ impl<'a> Interpreter<'a> {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
+    // TODO: Proper parsing, catch indirect calls to built-ins, native funs.
+    fn find_function(&self, name: &str) -> Option<UserNonLocal> {
+        let (namespace, literal) = name.split_once("::").unwrap_or(("awk", name));
+        self.symbols.functions.get_id(Identifier {
+            namespace: StaticInterner::intern_ident(namespace),
+            literal: StaticInterner::intern_ident(literal),
+        })
+    }
+
     fn for_in_keys(&mut self, place: Place, metadata: &[MetaId]) -> Result<Value<'a>> {
         let sorted_in = match self.mode {
             ExecMode::Posix => None,
@@ -899,16 +922,37 @@ impl<'a> Interpreter<'a> {
             None => Some(Cow::default()),
         };
         let order = name.as_deref().and_then(SortOrder::parse);
-        let keys = self.get_array(place, metadata, |arr| arr.array_keys(order))?;
-        let known = order.is_some() || matches!(name.as_deref(), Some(b"" | b"@unsorted"));
-        if known || keys.key_at(0).is_none() {
-            return Ok(keys);
+        if order.is_some() || matches!(name.as_deref(), Some(b"" | b"@unsorted")) {
+            return self.get_array(place, metadata, |arr| arr.array_keys(order));
+        }
+        let entries = self.get_array(place, metadata, Value::array_entries)?;
+        if entries.is_empty() {
+            return Ok(Value::new_keys(StdVec::new()));
         }
         let name = String::from_utf8_lossy(name.as_deref().unwrap_or_default());
-        Err(InterpreterError::UnknownSortOrder(
-            self.get_span(metadata),
-            name.into_owned(),
-        ))
+        match self.find_function(&name) {
+            Some(fun) => Ok(Value::new_sorter(Sorter::new(fun, entries))),
+            None => Err(InterpreterError::UnknownSortOrder(
+                self.get_span(metadata),
+                name.into_owned(),
+            )),
+        }
+    }
+
+    fn leave_rule(
+        &self,
+        signal: CtrlSig,
+        bytecode: &[Instruction],
+        metadata: &[MetaId],
+    ) -> Result<Signal> {
+        let sorting = self.ctx.frames.iter().any(|frame| {
+            let ret = bytecode.get(frame.ret_addr as usize);
+            matches!(ret, Some(Instruction::ForInSort { .. }))
+        });
+        if sorting {
+            return Err(InterpreterError::LeftComparison(self.get_span(metadata)));
+        }
+        Ok(Signal::Terminal(signal))
     }
 
     fn ret(&mut self, val: Value<'a>) {

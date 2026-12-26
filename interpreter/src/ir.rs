@@ -105,6 +105,7 @@ pub enum Instruction {
     DeleteP { arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     // `for (k in a)`: key snapshot of `arg`, indexed by position.
     ForInKeys { dest: Reg, arg: Arg, ty: PlaceTy },
+    ForInSort { keys: Reg, args: Reg },
     // One step of a `for (k in a)` loop over `keys`, reading position `idx` next. Sets `cond`
     // to whether there was one; if so, `key` gets it.
     ForInNext { cond: Reg, key: Reg, keys: Reg, idx: Reg },
@@ -518,6 +519,7 @@ impl Display for Instruction {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
+            Self::ForInSort { keys, args } => write!(f, "{op} {keys}, {args}"),
             Self::ForInNext { cond, key, keys, idx } => {
                 write!(f, "{op} {cond}, {key}, {keys}, {idx}")
             }
@@ -575,6 +577,7 @@ impl Instruction {
             Self::DeleteA { .. } => "adel",
             Self::DeleteP { .. } => "pdel",
             Self::ForInKeys { .. } => "fkeys",
+            Self::ForInSort { .. } => "fsort",
             Self::ForInNext { .. } => "fnext",
             Self::ConcatMany { .. } => "catv",
             Self::IntrinsicCall { .. } => "bcall",
