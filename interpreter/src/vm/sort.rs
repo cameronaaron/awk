@@ -18,6 +18,7 @@ use crate::{
 pub(super) struct SortOrder {
     by: SortBy,
     descending: bool,
+    untyped_first: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +31,7 @@ enum SortBy {
 }
 
 struct SortKey<'k, 'a> {
-    class: u8,
+    class: i8,
     rank: u64,
     text: Option<Cow<'k, [u8]>>,
     value: &'k Value<'a>,
@@ -52,13 +53,17 @@ impl SortOrder {
             b"@val_num_desc" => (SortBy::ValueNumber, true),
             _ => return None,
         };
-        Some(Self { by, descending })
+        Some(Self { by, descending, untyped_first: false })
+    }
+
+    pub(super) const fn untyped_first(self) -> Self {
+        Self { untyped_first: true, ..self }
     }
 
     pub(super) fn sorted_keys<'a>(self, array: &ArrayMap<'a>) -> Vec<Value<'a>> {
         let mut keys: Vec<_> = array
             .iter()
-            .map(|(index, value)| self.by.key(index, value))
+            .map(|(index, value)| self.by.key(index, value, self.untyped_first))
             .collect();
         keys.sort_unstable_by(SortKey::cmp);
         let index = |key: &SortKey| Value::new_string(key.index.into());
@@ -71,16 +76,22 @@ impl SortOrder {
 }
 
 impl SortBy {
-    fn key<'k, 'a>(self, index: &'k [u8], value: &'k Value<'a>) -> SortKey<'k, 'a> {
+    fn key<'k, 'a>(
+        self,
+        index: &'k [u8],
+        value: &'k Value<'a>,
+        untyped_first: bool,
+    ) -> SortKey<'k, 'a> {
         let key = |class, rank, text| SortKey { class, rank, text, value, index };
         let empty = Some(Cow::default());
         match self {
             Self::IndexString => key(0, text_rank(index), empty),
             Self::IndexNumber => key(0, num_rank(str_to_num(index)), empty),
+            _ if untyped_first && value.is_untyped() => key(-1, 0, empty),
             _ if value.is_array() => key(2, 0, empty),
             Self::ValueType if !value.is_textual() => key(0, num_rank(value.to_num()), empty),
             Self::ValueType | Self::ValueString => {
-                let class = u8::from(matches!(self, Self::ValueType));
+                let class = i8::from(matches!(self, Self::ValueType));
                 let text = value.to_bytes();
                 key(class, text_rank(&text), Some(text))
             }

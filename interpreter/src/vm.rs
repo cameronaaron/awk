@@ -229,7 +229,7 @@ impl<'a> Interpreter<'a> {
                 symbols.set_procinfo_fs(BuiltInVar::Fs);
                 symbols.define_unlexed_builtins();
             }
-            symbols.define_functab();
+            symbols.define_tables();
         }
         Self {
             ctx: Task::empty(),
@@ -607,7 +607,7 @@ impl<'a> Interpreter<'a> {
 
                     match place.array(self) {
                         Some(arr) => arr.array_insert(key, val.clone()),
-                        None => return Err(self.write_error(place, &key, metadata)),
+                        None => Some(self.write_table_elem(place, &key, val.clone(), metadata)?),
                     };
                     self.write_reg(dest, val);
                 }
@@ -815,11 +815,7 @@ impl<'a> Interpreter<'a> {
     pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
         let val = Value::new_input_string(value.into());
         match BuiltInVar::try_from(&var) {
-            Ok(sys)
-                if !sys.is_always_scalar()
-                    && (matches!(sys, BuiltInVar::Symtab)
-                        || self.symbols.get_btin(sys).is_array()) =>
-            {
+            Ok(sys) if !sys.is_always_scalar() && self.symbols.get_btin(sys).is_array() => {
                 Err(AssignError::Array(sys.to_string()))
             }
             Ok(sys) => {
@@ -833,9 +829,7 @@ impl<'a> Interpreter<'a> {
                 StaticInterner::resolve_ident(ident.literal, str::to_string),
             )),
             Err(ident) => {
-                let var = self.symbols.register_user_var(ident);
-                self.symbols.mark_global(var);
-                *self.symbols.user_mut(var) = val;
+                self.symbols.define_global(ident, val);
                 Ok(())
             }
         }
@@ -912,6 +906,10 @@ impl<'a> Interpreter<'a> {
     fn table_elem(&mut self, place: Place, key: &[u8], metadata: &[MetaId]) -> Result<Value<'a>> {
         let table = self.get_table(place, metadata)?;
         let val = match table {
+            Table::Symtab => match self.symbols.symtab_var(key) {
+                Some(var) => Some(self.read_symbol(var, metadata)?),
+                None => None,
+            },
             Table::Functab => self.symbols.functab_elems().get(key).cloned(),
         };
         val.ok_or_else(|| {
@@ -921,14 +919,29 @@ impl<'a> Interpreter<'a> {
     }
 
     #[cold]
-    fn write_error(&mut self, place: Place, key: &[u8], metadata: &[MetaId]) -> InterpreterError {
-        match self.get_table(place, metadata) {
-            Ok(table) => {
+    fn write_table_elem(
+        &mut self,
+        place: Place,
+        key: &[u8],
+        val: Value<'a>,
+        metadata: &[MetaId],
+    ) -> Result<()> {
+        let table = self.get_table(place, metadata)?;
+        let var = match table {
+            Table::Symtab => self.symbols.symtab_var(key),
+            Table::Functab => None,
+        };
+        let span = self.get_span(metadata);
+        // BUG(gawk): a built-in variable written through `SYMTAB` has no effect there.
+        let place = match var {
+            Some(Symbol::User(usr)) => Place::new(Arg { usr }, PlaceTy::UserVal),
+            Some(Symbol::BuiltIn(sys)) => Place::new(Arg { sys }, PlaceTy::BtInVal),
+            None => {
                 let key = String::from_utf8_lossy(key).into_owned();
-                InterpreterError::ReadOnlyElement(self.get_span(metadata), table, key)
+                return Err(InterpreterError::ReadOnlyElement(span, table, key));
             }
-            Err(err) => err,
-        }
+        };
+        place.write(self, val, span)
     }
 
     #[cold]
@@ -939,11 +952,29 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn read_symbol(&mut self, var: Symbol, metadata: &[MetaId]) -> Result<Value<'a>> {
+        if let Symbol::BuiltIn(BuiltInVar::Nf) = var {
+            self.sync_nf_read()
+                .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+        } else {
+            Ok(self.symbols.symbol(var).clone())
+        }
+    }
+
     #[cold]
-    fn table_snapshot(&self, table: Table) -> Value<'a> {
-        Value::new_array(match table {
+    fn table_snapshot(&mut self, table: Table, metadata: &[MetaId]) -> Result<Value<'a>> {
+        let elems = match table {
+            Table::Symtab => {
+                let nf = self.read_symbol(Symbol::BuiltIn(BuiltInVar::Nf), metadata)?;
+                let read = |(name, var): (&[u8], _)| match var {
+                    Symbol::BuiltIn(BuiltInVar::Nf) => (name.to_vec(), nf.clone()),
+                    _ => (name.to_vec(), self.symbols.symbol(var).clone()),
+                };
+                self.symbols.symtab_vars().map(read).collect()
+            }
             Table::Functab => self.symbols.functab_elems().clone(),
-        })
+        };
+        Ok(Value::new_array(elems))
     }
 
     /// Convenience wrapper to write a value at the current reg slice.
@@ -1006,12 +1037,13 @@ impl<'a> Interpreter<'a> {
             Some(name) => Some(name.to_bytes()),
             None => Some(Cow::default()),
         };
-        let order = name.as_deref().and_then(SortOrder::parse);
+        let mut order = name.as_deref().and_then(SortOrder::parse);
         let mut array = if let Some(arr) = place.array(self) {
             arr.clone()
         } else {
             let table = self.get_table(place, metadata)?;
-            self.table_snapshot(table)
+            order = order.map(SortOrder::untyped_first);
+            self.table_snapshot(table, metadata)?
         };
         let scalar_use = || InterpreterError::ArrayUseOfScalar(self.get_span(metadata));
         if order.is_some() || matches!(name.as_deref(), Some(b"" | b"@unsorted")) {

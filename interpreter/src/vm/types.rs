@@ -67,6 +67,7 @@ enum AwkValue<'a> {
 #[derive(Clone, Copy, Debug, Display, PartialEq, Eq)]
 #[display(rename_all = "UPPERCASE")]
 pub enum Table {
+    Symtab,
     Functab,
 }
 

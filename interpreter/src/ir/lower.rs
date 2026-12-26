@@ -124,8 +124,13 @@ impl<'a> CodeGen<'a> {
     }
 
     fn check_delete(&mut self, var: &Variable) {
-        if matches!(var, Variable::Functab) && self.mode != ExecMode::Posix {
-            self.fail_namespace(LoweringError::DeleteFromTable(Table::Functab));
+        let table = match var {
+            Variable::Symtab => Table::Symtab,
+            Variable::Functab => Table::Functab,
+            _ => return,
+        };
+        if self.mode != ExecMode::Posix {
+            self.fail_namespace(LoweringError::DeleteFromTable(table));
         }
     }
 

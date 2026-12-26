@@ -3,12 +3,13 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-//! TODO: `SYMTAB` magic, auto-set variables.
+//! TODO: auto-set variables.
 
 use std::{iter::once, mem::take};
 
 use ahash::RandomState;
 use bumpalo::Bump;
+use hashbrown::HashMap;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
@@ -35,8 +36,9 @@ pub struct SymbolTable<'a> {
     pub(super) functions: RawSymbolTable<'a, Option<Function>>,
     used_builtins: u32,
     globals: Vec<bool>,
+    symtab_elems: HashMap<Vec<u8>, Symbol, RandomState>,
     functab_elems: ArrayMap<'a>,
-    // Built-in variables as dedicated fields. `SYMTAB` is intentionally omitted.
+    // Built-in variables as dedicated fields.
     /// Number of elements in `ARGV`. Set from the CLI at startup; the program may
     /// change it to add/drop input files.
     pub(super) argc: Value<'a>,
@@ -105,6 +107,7 @@ pub struct SymbolTable<'a> {
     /// GNU extension: gettext text domain for localized strings. Default
     /// `"messages"`.
     pub(super) textdomain: Value<'a>,
+    pub(super) symtab: Value<'a>,
     pub(super) functab: Value<'a>,
 }
 
@@ -190,6 +193,7 @@ impl<'a> SymbolTable<'a> {
             functions: RawSymbolTable::new_in(arena),
             used_builtins: 0,
             globals: Vec::new(),
+            symtab_elems: HashMap::default(),
             functab_elems: ArrayMap::default(),
             // Static / well-known defaults; I/O-driven values stay at their
             // pre-input zeros/empties until the reader wires them up.
@@ -220,6 +224,7 @@ impl<'a> SymbolTable<'a> {
             rlength: Value::new_int(0),
             subsep: Value::new_str(b"\x1c"),
             textdomain: Value::new_str(b"messages"),
+            symtab: Value::new_untyped(),
             functab: Value::new_untyped(),
         }
     }
@@ -323,17 +328,20 @@ impl<'a> SymbolTable<'a> {
             ("TEXTDOMAIN", self.textdomain.clone()),
         ];
         for (name, value) in defaults {
-            let var = self.register_user_var(Identifier {
+            let ident = Identifier {
                 namespace: StaticInterner::awk_ident(),
                 literal: StaticInterner::intern_ident(name),
-            });
-            *self.user_mut(var) = value;
-            self.mark_global(var);
+            };
+            self.define_global(ident, value);
         }
     }
 
-    pub(super) fn define_functab(&mut self) {
+    pub(super) fn define_tables(&mut self) {
+        self.symtab = Value::new_table(Table::Symtab);
         self.functab = Value::new_table(Table::Functab);
+        if self.is_used(BuiltInVar::Symtab) {
+            self.symtab_elems = self.global_vars().collect();
+        }
         if self.is_used(BuiltInVar::Functab) {
             self.functab_elems = BuiltinFunction::all()
                 .map(|fun| fun.to_string().into_bytes())
@@ -343,18 +351,47 @@ impl<'a> SymbolTable<'a> {
         }
     }
 
+    pub(super) fn define_global(&mut self, ident: Identifier, value: Value<'a>) {
+        let var = self.register_user_var(ident);
+        self.mark_global(var);
+        *self.user_mut(var) = value;
+        if self.symtab.is_array() && self.is_used(BuiltInVar::Symtab) {
+            self.symtab_elems
+                .insert(qualified_name(ident), Symbol::User(var));
+        }
+    }
+
+    pub(super) fn symbol(&self, var: Symbol) -> &Value<'a> {
+        match var {
+            Symbol::User(var) => self.user(var),
+            Symbol::BuiltIn(var) => self.get_btin(var),
+        }
+    }
+
+    pub(super) fn symtab_var(&self, name: &[u8]) -> Option<Symbol> {
+        self.symtab_elems.get(name).copied()
+    }
+
+    pub(super) fn symtab_vars(&self) -> impl Iterator<Item = (&[u8], Symbol)> {
+        self.symtab_elems
+            .iter()
+            .map(|(name, &var)| (name.as_slice(), var))
+    }
+
     pub(super) const fn functab_elems(&self) -> &ArrayMap<'a> {
         &self.functab_elems
     }
 
     pub fn table_len(&self, table: Table) -> usize {
         match table {
+            Table::Symtab => self.symtab_elems.len(),
             Table::Functab => self.functab_elems.len(),
         }
     }
 
     pub(super) fn table_has(&self, table: Table, key: &[u8]) -> bool {
         match table {
+            Table::Symtab => self.symtab_elems.contains_key(key),
             Table::Functab => self.functab_elems.contains_key(key),
         }
     }
@@ -396,6 +433,10 @@ impl<'a> SymbolTable<'a> {
 
     pub const fn mark_used(&mut self, var: BuiltInVar) {
         self.used_builtins |= 1 << var as u32;
+        if matches!(var, BuiltInVar::Symtab) {
+            self.used_builtins |= 1 << BuiltInVar::Environ as u32;
+            self.used_builtins |= 1 << BuiltInVar::Procinfo as u32;
+        }
     }
 
     pub const fn is_used(&self, var: BuiltInVar) -> bool {
@@ -423,8 +464,9 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rlength => &self.rlength,
             BuiltInVar::Environ => &self.environ,
             BuiltInVar::Procinfo => &self.procinfo,
+            BuiltInVar::Symtab => &self.symtab,
             BuiltInVar::Functab => &self.functab,
-            _ => todo!(),
+            BuiltInVar::Nf => unreachable!("NF is computed from the record"),
         }
     }
 
@@ -449,8 +491,9 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rlength => &mut self.rlength,
             BuiltInVar::Environ => &mut self.environ,
             BuiltInVar::Procinfo => &mut self.procinfo,
+            BuiltInVar::Symtab => &mut self.symtab,
             BuiltInVar::Functab => &mut self.functab,
-            _ => todo!(),
+            BuiltInVar::Nf => unreachable!("NF is computed from the record"),
         }
     }
 }

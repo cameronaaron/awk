@@ -3012,7 +3012,7 @@ fn environ_is_an_ordinary_array() {
 
 #[test]
 fn assigning_to_a_built_in_array_is_fatal() {
-    for name in ["ENVIRON", "ARGV", "PROCINFO", "FUNCTAB"] {
+    for name in ["ENVIRON", "ARGV", "PROCINFO", "SYMTAB", "FUNCTAB"] {
         for program in [
             format!("BEGIN {{ {name} = 1 }}"),
             format!("BEGIN {{ {name}++ }}"),
@@ -3457,6 +3457,217 @@ fn deleting_from_functab_fails_before_the_program_runs() {
 }
 
 #[test]
+fn symtab_reads_and_writes_global_variables() {
+    check(
+        &[r#"BEGIN {
+            a = 5; print SYMTAB["a"]
+            SYMTAB["a"] = 4; print a, SYMTAB["a"]
+            print SYMTAB["a"]++, ++SYMTAB["a"], SYMTAB["a"] += 3, a
+            SYMTAB["a"] = "s"; print a, typeof(a), typeof(SYMTAB["a"])
+            name = "name"; SYMTAB[name] = name name; print name
+            print typeof(SYMTAB["u"]), u
+            print typeof(SYMTAB["u"])
+            print typeof(SYMTAB), isarray(SYMTAB)
+        }"#],
+        "5\n4 4\n4 6 9 9\ns string string\nnamename\nuntyped \nunassigned\narray 1\n",
+    );
+}
+
+#[test]
+fn symtab_reaches_arrays() {
+    check(
+        &[r#"function fill(arr) { arr["new"] = 7 }
+        BEGIN {
+            a[1] = 2
+            print SYMTAB["a"][1], (1 in SYMTAB["a"]), (2 in SYMTAB["a"]), length(SYMTAB["a"])
+            SYMTAB["a"][3] = 4; print a[3]
+            fill(SYMTAB["a"]); print a["new"], isarray(SYMTAB["a"])
+            for (k in SYMTAB["a"]) n++
+            print n
+            SYMTAB["ENVIRON"]["Q"] = 2; print ENVIRON["Q"]
+            print SYMTAB["PROCINFO"]["FS"]
+            SYMTAB["PROCINFO"]["zz"] = 1; print PROCINFO["zz"]
+        }"#],
+        "2 1 0 1\n4\n7 1\n3\n2\nFS\n1\n",
+    );
+    ucmd()
+        .env("AWK_TEST_VAR", "seen")
+        .arg(
+            r#"BEGIN { print SYMTAB["ENVIRON"]["AWK_TEST_VAR"], (SYMTAB["PROCINFO"]["pid"] > 0) }"#,
+        )
+        .succeeds()
+        .stdout_only("seen 1\n");
+}
+
+#[test]
+fn symtab_can_be_passed_to_a_function() {
+    check(
+        &[
+            r#"function set(t, k, v) { t[k] = v; return length(t) - length(SYMTAB) }
+        function set_deep(t) { t["arr"][1] = "deep" }
+        BEGIN {
+            a = 1; print set(SYMTAB, "a", 7), a
+            arr[0]; set_deep(SYMTAB); print arr[1]
+        }"#,
+        ],
+        "0 7\ndeep\n",
+    );
+}
+
+#[test]
+fn symtab_lists_only_global_variables() {
+    check(
+        &[r#"function foo(param) { print param }
+        BEGIN {
+            print ("foo" in SYMTAB), ("param" in SYMTAB), ("length" in SYMTAB)
+            print ("SYMTAB" in SYMTAB), ("FUNCTAB" in SYMTAB), ("nope" in SYMTAB)
+            print ("ENVIRON" in SYMTAB), ("PROCINFO" in SYMTAB), ("NF" in SYMTAB), ("k" in SYMTAB)
+            print ("nope" in SYMTAB), ((1, 2) in SYMTAB), length(SYMTAB)
+            PROCINFO["sorted_in"] = "@ind_str_asc"
+            for (k in SYMTAB) printf "%s ", k
+            print ""
+        }
+        /x/, /y/ {}"#],
+        "0 0 0\n0 0 0\n1 1 1 1\n0 0 29\n\
+         ARGC ARGIND ARGV BINMODE CONVFMT ENVIRON ERRNO FIELDWIDTHS FILENAME FNR FPAT FS \
+         IGNORECASE LINT NF NR OFMT OFS ORS PREC PROCINFO RLENGTH ROUNDMODE RS RSTART RT SUBSEP \
+         TEXTDOMAIN k \n",
+    );
+}
+
+#[test]
+fn symtab_qualifies_names_with_their_namespace() {
+    check(
+        &[r#"@namespace "test"
+        BEGIN { bar = 3; awk::baz = 1 }
+        @namespace "awk"
+        BEGIN {
+            print SYMTAB["test::bar"], ("bar" in SYMTAB), ("baz" in SYMTAB), ("awk::baz" in SYMTAB)
+            SYMTAB["test::bar"] = 4; print test::bar
+        }"#],
+        "3 0 1 0\n4\n",
+    );
+}
+
+#[test]
+fn symtab_includes_variables_from_the_command_line() {
+    check(
+        &[
+            "-v",
+            "x=3",
+            r#"BEGIN { print SYMTAB["x"], typeof(SYMTAB["x"]) }"#,
+        ],
+        "3 strnum\n",
+    );
+}
+
+#[test]
+fn symtab_reads_built_in_variables() {
+    ucmd()
+        .arg(
+            r#"{ print SYMTAB["NF"], SYMTAB["NR"], SYMTAB["FNR"], SYMTAB["FS"] "|"
+            $5 = "x"; print SYMTAB["NF"], SYMTAB["CONVFMT"], SYMTAB["BINMODE"] }"#,
+        )
+        .pipe_in("a b c\n")
+        .succeeds()
+        .stdout_only("3 1 1  |\n5 %.6g 0\n");
+}
+
+#[test]
+fn symtab_can_be_sorted() {
+    check(
+        &[r#"function desc(i1, v1, i2, v2) { return i1 < i2 ? 1 : -1 }
+        function show(order,    j) {
+            PROCINFO["sorted_in"] = order
+            for (j in SYMTAB) if (j !~ /^[A-Z]/) printf "%s ", j
+            print ""
+        }
+        BEGIN {
+            z = "s"; y = -1; ab[1]
+            show("@val_type_asc"); show("@val_type_desc"); show("desc")
+            if (0) unused = v
+        }"#],
+        "unused v y z ab \nab z y v unused \nz y v unused ab \n",
+    );
+}
+
+#[test]
+fn symtab_rejects_what_is_not_a_global_variable() {
+    for program in [
+        r#"BEGIN { SYMTAB["x"] }"#,
+        r#"BEGIN { SYMTAB["x"] = 1 }"#,
+        r#"BEGIN { SYMTAB["x"]++ }"#,
+        r#"BEGIN { SYMTAB["x"][1] = 1 }"#,
+        r#"BEGIN { print length(SYMTAB["x"]) }"#,
+        r#"BEGIN { SYMTAB["SYMTAB"] }"#,
+        r#"function f(p) { SYMTAB["p"] = 1 } BEGIN { f(1) }"#,
+        r#"BEGIN { a[1]; SYMTAB["a"] = 1 }"#,
+        r#"BEGIN { SYMTAB["ENVIRON"] = 1 }"#,
+        r#"BEGIN { a = 1; SYMTAB["a"][1] = 1 }"#,
+        r#"BEGIN { SYMTAB["NR"][1] = 1 }"#,
+        r#"BEGIN { SYMTAB["u"][1] = 1; u }"#,
+        r#"BEGIN { a = 1; print (1 in SYMTAB["a"]) }"#,
+        r#"BEGIN { a = 5; delete SYMTAB["a"] }"#,
+        "BEGIN { delete SYMTAB }",
+    ] {
+        check_fatal(program);
+    }
+}
+
+#[test]
+fn symtab_is_an_ordinary_array_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        check(
+            &[
+                mode,
+                r"BEGIN {
+                    SYMTAB[1] = 2; print SYMTAB[1], length(SYMTAB)
+                    delete SYMTAB[1]; print length(SYMTAB); SYMTAB[2]; delete SYMTAB
+                    print length(SYMTAB)
+                }",
+            ],
+            "2 1\n0\n0\n",
+        );
+    }
+}
+
+#[test]
+fn symtab_cannot_be_deleted_through_a_parameter() {
+    // BUG(gawk): it deletes the elements, and may crash afterwards.
+    check_fatal("function f(t) { delete t } BEGIN { f(SYMTAB) }");
+    check_fatal(r#"function f(t) { delete t["NR"] } BEGIN { f(SYMTAB) }"#);
+}
+
+#[test]
+fn symtab_writes_to_built_in_variables_take_effect() {
+    // BUG(gawk): it ignores a new `NF` and goes on with the old `OFS` and `FS`.
+    ucmd()
+        .arg(
+            r#"{ SYMTAB["OFS"] = "-"; SYMTAB["NF"] = 2; print $0, "x"
+            SYMTAB["FS"] = ","; print PROCINFO["FS"], OFS, NF
+            SYMTAB["FPAT"] = "[a-z]"; print PROCINFO["FS"] }"#,
+        )
+        .pipe_in("a b c\nab,c\n")
+        .succeeds()
+        .stdout_only("a-b-x\nFS---2\nFPAT\na-b-x\nFS---2\nFPAT\n");
+}
+
+#[test]
+fn deleting_from_symtab_fails_before_the_program_runs() {
+    for delete in [
+        "delete SYMTAB",
+        r#"delete SYMTAB["b"]"#,
+        r#"delete SYMTAB["b"][1]"#,
+        r#"delete SYMTAB["ENVIRON"]["X"]"#,
+    ] {
+        check_fatal(&format!(r#"BEGIN {{ b[1]; print "no"; {delete} }}"#));
+        check_fatal(&format!(
+            r#"BEGIN {{ print "no" }} function unused() {{ {delete} }}"#
+        ));
+    }
+}
+
+#[test]
 fn a_subarray_used_as_a_scalar_is_fatal() {
     for statement in [
         "print a[1]",
@@ -3473,6 +3684,7 @@ fn a_subarray_used_as_a_scalar_is_fatal() {
         "x = toupper(a[1])",
         "x = int(a[1])",
         "x = and(a[1], 1)",
+        r#"print SYMTAB["a"]"#,
     ] {
         let result = ucmd()
             .arg(format!(
